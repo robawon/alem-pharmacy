@@ -44,7 +44,7 @@ export default function AdminSettingsPage() {
             <CardContent className="space-y-3 text-sm">
               <div className="flex items-center justify-between border-b border-border/60 pb-2">
                 <span className="text-muted">Database Engine</span>
-                <span className="font-mono text-xs">PostgreSQL / Supabase</span>
+                <span className="font-mono text-xs">PostgreSQL</span>
               </div>
               <div className="flex items-center justify-between border-b border-border/60 pb-2">
                 <span className="text-muted">Framework</span>

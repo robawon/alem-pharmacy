@@ -30,6 +30,7 @@ import {
   YAxis,
 } from "recharts";
 import { AppShell } from "@/components/layout/AppShell";
+import { AdminResetPasswordModal, TargetUser } from "@/components/admin/AdminResetPasswordModal";
 import { AuditLogPanel } from "@/components/audit/AuditLogPanel";
 import { StockTable } from "@/components/inventory/StockTable";
 import { AddMedicineDialog } from "@/components/ui/AddMedicineDialog";
@@ -69,7 +70,6 @@ import {
 import { useStore } from "@/lib/store";
 import type { Role, StaffProfile } from "@/lib/types";
 import { currency, formatAddisDateTime } from "@/lib/utils";
-import { createClient } from "@/lib/supabase/client";
 import { getLast7CalendarDays, getLocalDateKey, isDateIn7DayWindow } from "@/lib/date-range";
 
 const roleOptions: Role[] = ["admin", "pharmacist", "cashier", "inventory", "customer"];
@@ -100,11 +100,13 @@ export default function AdminDashboardPage() {
 }
 
 function AdminDashboardContent() {
-  const { inventory, auditLogs, staffProfiles, completedSales, inPersonOrders, changeRole, toggleStaffStatus, removeStaff, currentUser } = useStore();
+  const { inventory, auditLogs, staffProfiles, completedSales, inPersonOrders, changeRole, toggleStaffStatus, removeStaff, currentUser, refreshDashboardData } = useStore();
   const [showAddMedicine, setShowAddMedicine] = useState(false);
   const [searchTerm, setSearchTerm] = useState("");
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [activeSheetProfile, setActiveSheetProfile] = useState<StaffProfile | null>(null);
+  const [resetTarget, setResetTarget] = useState<TargetUser | null>(null);
+  const [resetModalOpen, setResetModalOpen] = useState(false);
 
   const [pendingVerificationCount, setPendingVerificationCount] = useState<number | null>(null);
   const [dashboardDate, setDashboardDate] = useState<Date | null>(null);
@@ -116,32 +118,17 @@ function AdminDashboardContent() {
   useEffect(() => {
     async function loadPendingCount() {
       try {
-        const supabase = createClient();
-        const { count, error } = await supabase
-          .from("staff_profiles")
-          .select("id", { count: "exact", head: true })
-          .eq("is_verified", false);
-
-        if (!error && count !== null) {
-          setPendingVerificationCount(count);
-        }
+        const response = await fetch("/api/admin/pending-users", { cache: "no-store" });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.message || "Unable to load pending users.");
+        setPendingVerificationCount(Array.isArray(result.data) ? result.data.length : 0);
       } catch (err) {
-        console.warn("Failed to load pending verification count:", err);
+        console.error("Failed to load pending verification count:", err);
       }
     }
-    loadPendingCount();
-
-    const supabase = createClient();
-    const channel = supabase
-      .channel("admin-kpi-approvals-realtime")
-      .on("postgres_changes", { event: "*", schema: "public", table: "staff_profiles" }, () => {
-        loadPendingCount();
-      })
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    void loadPendingCount();
+    const interval = window.setInterval(loadPendingCount, 15000);
+    return () => window.clearInterval(interval);
   }, []);
 
   useEffect(() => {
@@ -513,7 +500,7 @@ function AdminDashboardContent() {
             <div>
               <CardTitle>Project Context & Architecture</CardTitle>
               <p className="mt-1 text-sm text-muted">
-                Staff & user management for Alem Pharmacy powered by live Supabase records.
+                Staff and user management backed by live PostgreSQL records.
               </p>
             </div>
             <Button size="sm" variant="outline" onClick={() => setToastMessage("Staff roster refreshed from the database.")}>
@@ -674,7 +661,10 @@ function AdminDashboardContent() {
                           <DropdownMenuItem onClick={() => setToastMessage(`Edit profile flow is connected to the live staff record for ${profile.name}.`)}>
                             <Pencil className="mr-2 h-4 w-4" /> Edit Profile
                           </DropdownMenuItem>
-                          <DropdownMenuItem onClick={() => setToastMessage(`Password reset requested for ${profile.name}.`)}>
+                          <DropdownMenuItem onClick={() => {
+                            setResetTarget({ id: profile.id, name: profile.name, email: profile.email, role: profile.role });
+                            setResetModalOpen(true);
+                          }}>
                             <KeyRound className="mr-2 h-4 w-4" /> Reset Password
                           </DropdownMenuItem>
                           <DropdownMenuItem onClick={() => setActiveSheetProfile(profile)}>
@@ -751,6 +741,12 @@ function AdminDashboardContent() {
           </div>
         </SheetContent>
       </Sheet>
+      <AdminResetPasswordModal
+        isOpen={resetModalOpen}
+        onClose={() => setResetModalOpen(false)}
+        targetUser={resetTarget}
+        onSuccess={() => { void refreshDashboardData(); }}
+      />
     </div>
   );
 }

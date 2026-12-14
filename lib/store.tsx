@@ -2,20 +2,19 @@
 
 import React, { createContext, useCallback, useContext, useState, useMemo, useEffect, useRef } from "react";
 import { AuditLogEntry, CartItem, CatalogItem, CurrentUser, CustomerContactInfo, CustomerOrder, DiscountInfo, ParkedCart, Prescription, Role, SaleRecord, StaffProfile, StockBatch, InPersonOrder, InPersonOrderItem } from "./types";
-import { initialAuditLogs, initialCatalog, initialCustomerOrders, initialInventory, initialPrescriptions, initialStaffProfiles } from "./mock-data";
 import { currency, newId } from "./utils";
-import { createClient } from "./supabase/client";
 import {
   fetchInventory, fetchPrescriptions, fetchAuditLogs, fetchCatalog,
   fetchCustomerOrders, fetchCompletedSales, fetchStaffProfiles,
   insertInventoryBatch, updateInventoryBatch, deleteInventoryBatch, updatePrescriptionStatus,
   appendAuditLog, insertCatalogItem, insertCustomerOrder,
   updateCustomerOrderStatus as dbUpdateOrderStatus, insertCompletedSale,
-  insertUploadedPrescription, fetchUploadedPrescriptions, updateUploadedPrescriptionStatus,
+  fetchUploadedPrescriptions, updateUploadedPrescriptionStatus,
   insertStaffProfile, updateStaffRole, updateStaffStatus, deleteStaffProfile, updateMedicineRecord,
   updateStaffProfile, restoreInventoryStock, restoreCatalogStock, deductInventoryStock, deductCatalogStock,
   updateCatalogItem, fetchPharmacyOrders, fetchPharmacyOrderById, insertPharmacyOrder, updatePharmacyOrderStatus, getPharmacyOrderSaleId,
   updateCustomerOrderViewed, updatePharmacyOrderViewed, toSaleRecord, fetchCompletedSaleById,
+  claimPharmacyOrder, releasePharmacyOrderSaleClaim,
   fetchInventoryBatchById,
 } from "./db";
 
@@ -91,7 +90,7 @@ interface StoreContextType extends State {
   removeFromCustomerCart: (catalogId: string) => void;
   updateCustomerCartQty: (catalogId: string, delta: number) => void;
   placeCustomerOrder: (contactInfo: CustomerContactInfo, prescriptionFile?: { fileName: string; notes: string }) => void;
-  uploadCustomerPrescription: (upload: Omit<CustomerPrescriptionUpload, "id" | "status" | "uploadedAt">) => void;
+  uploadCustomerPrescription: (upload: Omit<CustomerPrescriptionUpload, "id" | "status" | "uploadedAt"> & { id?: string; uploadedAt?: string }) => void;
   addCatalogItem: (item: Omit<CatalogItem, "id"> & { batchNumber?: string; expiryDate?: string; safetyThreshold?: number }) => Promise<boolean>;
   updateCustomerOrderStatus: (orderId: string, status: string) => void;
   markCustomerOrderAsViewed: (orderId: string) => void;
@@ -116,7 +115,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [inventory, setInventory] = useState<StockBatch[]>([]);
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [cart, setCart] = useState<CartItem[]>([]);
-  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(initialAuditLogs);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [completedSales, setCompletedSales] = useState<SaleRecord[]>([]);
   const [parkedCarts, setParkedCarts] = useState<ParkedCart[]>([]);
   const [activeDiscount, setActiveDiscount] = useState<DiscountInfo | null>(null);
@@ -128,258 +127,91 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [uploadedPrescriptions, setUploadedPrescriptions] = useState<CustomerPrescriptionUpload[]>([]);
   const [inPersonOrders, setInPersonOrders] = useState<InPersonOrder[]>([]);
 
-  // localStorage sync removed — Supabase Realtime is the single source of truth for all multi-device data.
-
-  // ── Bootstrap from Supabase ──────────────────────────────────────────────
   useEffect(() => {
-    async function loadFromDB() {
+    let mounted = true;
+    async function restoreSession() {
       try {
-        const [inv, rx, logs, cat, orders, sales, staff, uploadedRx, pharmacyOrders] = await Promise.all([
-          fetchInventory(),
-          fetchPrescriptions(),
-          fetchAuditLogs(),
-          fetchCatalog(),
-          fetchCustomerOrders(),
-          fetchCompletedSales(),
-          fetchStaffProfiles(),
-          fetchUploadedPrescriptions(),
-          fetchPharmacyOrders(),
-        ]);
-        setInventory(inv);
-        setPrescriptions(rx);
-        setAuditLogs(logs);
-        setCatalog(cat);
-        setCustomerOrders(orders);
-        setCompletedSales(sales);
-        setStaffProfiles(staff);
-        setUploadedPrescriptions(uploadedRx);
-        setInPersonOrders(pharmacyOrders);
-      } catch (e) {
-        console.warn("Supabase load failed:", e);
-      } finally {
-        setDbReady(true);
-      }
+        const response = await fetch("/api/auth/me", { cache: "no-store" });
+        if (!response.ok) return;
+        const result = await response.json();
+        if (mounted && result.success && result.user) {
+          setCurrentUser({
+            id: result.user.id,
+            name: result.user.name,
+            role: result.user.role,
+            avatarUrl: result.user.avatarUrl,
+            passwordChangeRequired: result.user.passwordChangeRequired === true,
+          });
+        }
+      } catch (error) { console.error("Failed to restore session:", error); }
     }
-    loadFromDB();
-
-    // Restore current user from Supabase auth session
-    const supabase = createClient();
-    supabase.auth.getUser().then(async ({ data: { user } }) => {
-      if (!user) return;
-      const { data: profile } = await supabase
-        .from("staff_profiles")
-        .select("id, name, role, status, email")
-        .eq("id", user.id)
-        .maybeSingle();
-
-      if (profile && profile.status !== "suspended") {
-        setCurrentUser({
-          id: profile.id,
-          name: profile.name,
-          role: profile.role,
-        });
-      }
-    }).catch((e) => console.warn("Failed to restore session:", e));
-
-    // Live Real-Time Subscriptions across all tables and roles
-    const channel = supabase
-      .channel("realtime-pms-sync")
-      .on("postgres_changes", { event: "*", schema: "public", table: "inventory" }, (payload: any) => {
-        if (payload?.eventType === "INSERT" && payload?.new) {
-          try {
-            const row = payload.new;
-            const newBatch: StockBatch = {
-              id: row.id,
-              drugName: row.drug_name,
-              batchNumber: row.batch_number,
-              expiryDate: row.expiry_date,
-              safetyThreshold: row.safety_threshold,
-              unitPrice: Number(row.unit_price),
-              quantity: row.quantity,
-              quarantined: row.quarantined,
-              category: row.category ?? undefined,
-            };
-            setInventory(prev => {
-              if (prev.some(b => b.id === newBatch.id)) return prev;
-              return [...prev, newBatch];
-            });
-          } catch (e) {
-            console.warn("Realtime inventory INSERT parse error:", e);
-          }
-        } else if (payload?.eventType === "UPDATE" && payload?.new) {
-          try {
-            const row = payload.new;
-            const updatedBatch: StockBatch = {
-              id: row.id,
-              drugName: row.drug_name,
-              batchNumber: row.batch_number,
-              expiryDate: row.expiry_date,
-              safetyThreshold: row.safety_threshold,
-              unitPrice: Number(row.unit_price),
-              quantity: row.quantity,
-              quarantined: row.quarantined,
-              category: row.category ?? undefined,
-            };
-            setInventory(prev => prev.map(b => b.id === updatedBatch.id ? updatedBatch : b));
-          } catch (e) {
-            console.warn("Realtime inventory UPDATE parse error:", e);
-          }
-        } else if (payload?.eventType === "DELETE" && payload?.old) {
-          const deletedId = payload.old.id;
-          if (deletedId) {
-            setInventory(prev => prev.filter(b => b.id !== deletedId));
-          }
-        } else {
-          fetchInventory().then(inv => {
-            if (inv && inv.length > 0) setInventory(inv);
-          }).catch(console.error);
-        }
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "catalog_items" }, () => {
-        fetchCatalog().then(setCatalog).catch(console.error);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "customer_orders" }, () => {
-        // Only refresh regular customer orders — in-person orders now live in pharmacy_orders
-        fetchCustomerOrders().then(setCustomerOrders).catch(console.error);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "pharmacy_orders" }, () => {
-        // Pharmacist creates order → INSERT fires here → cashier sees it immediately
-        // Cashier receives/completes order → UPDATE fires here → pharmacist sees update
-        fetchPharmacyOrders().then(setInPersonOrders).catch(console.error);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "completed_sales" }, (payload: any) => {
-        if (payload?.eventType === "INSERT" && payload?.new) {
-          try {
-            const newRecord = toSaleRecord(payload.new);
-            setCompletedSales((prev) => {
-              if (prev.some((s) => s.id === newRecord.id)) return prev;
-              const next = [newRecord, ...prev];
-              return next.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
-            });
-          } catch (err) {
-            console.warn("Failed to process realtime completed_sales INSERT payload:", err);
-          }
-        } else if (payload?.eventType === "UPDATE" && payload?.new) {
-          try {
-            const updatedRecord = toSaleRecord(payload.new);
-            setCompletedSales((prev) => {
-              const map = new Map<string, SaleRecord>();
-              prev.forEach((s) => map.set(s.id, s));
-              map.set(updatedRecord.id, updatedRecord);
-              return Array.from(map.values()).sort(
-                (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-              );
-            });
-          } catch (err) {
-            console.warn("Failed to process realtime completed_sales UPDATE payload:", err);
-          }
-        } else if (payload?.eventType === "DELETE" && payload?.old) {
-          try {
-            const deletedId = payload.old.id;
-            setCompletedSales((prev) => prev.filter((s) => s.id !== deletedId));
-          } catch (err) {
-            console.warn("Failed to process realtime completed_sales DELETE payload:", err);
-          }
-        }
-
-        // Individual INSERT/UPDATE/DELETE handlers above keep state in sync without a full re-fetch.
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "uploaded_prescriptions" }, () => {
-        fetchUploadedPrescriptions().then(setUploadedPrescriptions).catch(console.error);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "staff_profiles" }, () => {
-        fetchStaffProfiles().then(setStaffProfiles).catch(console.error);
-      })
-      .on("postgres_changes", { event: "*", schema: "public", table: "prescriptions" }, () => {
-        fetchPrescriptions().then(setPrescriptions).catch(console.error);
-      })
-      .subscribe();
-
-    // Fallback polling loop (every 30 seconds) to ensure Admin Dashboard stays in sync with DB
-    const pollInterval = setInterval(() => {
-      fetchCompletedSales().then((fetched) => {
-        if (!fetched || fetched.length === 0) return;
-        setCompletedSales((prev) => {
-          const map = new Map<string, SaleRecord>();
-          fetched.forEach((s) => map.set(s.id, s));
-          return Array.from(map.values()).sort(
-            (a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime()
-          );
-        });
-      }).catch(console.error);
-
-      fetchPharmacyOrders().then((orders) => {
-        if (!orders || orders.length === 0) return;
-        setInPersonOrders(orders);
-      }).catch(console.error);
-
-      fetchInventory().then((inv) => {
-        if (!inv || inv.length === 0) return;
-        setInventory(inv);
-      }).catch(console.error);
-    }, 30000);
-
-    // Auto-reconnect and re-sync when network reconnects (offline -> online)
-    const handleOnline = () => {
-      console.log("[StoreProvider] Device online — reconciling latest Supabase state...");
-      Promise.all([
-        fetchCompletedSales().then(setCompletedSales),
-        fetchPharmacyOrders().then(setInPersonOrders),
-        fetchInventory().then(setInventory),
-        fetchStaffProfiles().then(setStaffProfiles),
-      ]).catch(console.error);
-    };
-
-    window.addEventListener("online", handleOnline);
-
-    return () => {
-      supabase.removeChannel(channel);
-      clearInterval(pollInterval);
-      window.removeEventListener("online", handleOnline);
-    };
+    void restoreSession();
+    return () => { mounted = false; };
   }, []);
 
-  // ── Real-Time Online/Offline Presence Tracking ────────────────────────────
+  useEffect(() => {
+    let mounted = true;
+    if (!currentUser || currentUser.passwordChangeRequired) { setDbReady(true); return () => { mounted = false; }; }
+    async function refreshFromDatabase() {
+      const results = await Promise.allSettled([
+        fetchInventory(), fetchPrescriptions(), fetchAuditLogs(), fetchCatalog(), fetchCustomerOrders(),
+        fetchCompletedSales(), fetchStaffProfiles(), fetchUploadedPrescriptions(), fetchPharmacyOrders(),
+      ]);
+      if (!mounted) return;
+      if (results[0].status === "fulfilled") setInventory(results[0].value);
+      else console.error("Inventory refresh failed:", results[0].reason);
+      if (results[1].status === "fulfilled") setPrescriptions(results[1].value);
+      else console.error("Prescription refresh failed:", results[1].reason);
+      if (results[2].status === "fulfilled") setAuditLogs(results[2].value);
+      else console.error("Audit log refresh failed:", results[2].reason);
+      if (results[3].status === "fulfilled") setCatalog(results[3].value);
+      else console.error("Catalog refresh failed:", results[3].reason);
+      if (results[4].status === "fulfilled") setCustomerOrders(results[4].value);
+      else console.error("Customer order refresh failed:", results[4].reason);
+      if (results[5].status === "fulfilled") setCompletedSales(results[5].value);
+      else console.error("Sales refresh failed:", results[5].reason);
+      if (results[6].status === "fulfilled") setStaffProfiles(results[6].value);
+      else console.error("Staff refresh failed:", results[6].reason);
+      if (results[7].status === "fulfilled") setUploadedPrescriptions(results[7].value);
+      else console.error("Uploaded prescription refresh failed:", results[7].reason);
+      if (results[8].status === "fulfilled") setInPersonOrders(results[8].value);
+      else console.error("Pharmacy order refresh failed:", results[8].reason);
+      setDbReady(true);
+    }
+    setDbReady(false);
+    void refreshFromDatabase();
+    const pollInterval = window.setInterval(() => { void refreshFromDatabase(); }, 30000);
+    const handleOnline = () => { void refreshFromDatabase(); };
+    window.addEventListener("online", handleOnline);
+    return () => { mounted = false; window.clearInterval(pollInterval); window.removeEventListener("online", handleOnline); };
+  }, [currentUser]);
+
+  // PostgreSQL-backed online presence
   const [onlineUserIds, setOnlineUserIds] = useState<Set<string>>(new Set());
 
   useEffect(() => {
-    const supabase = createClient();
-    const presenceKey = currentUser?.id || `guest-${Math.random().toString(36).substring(2, 9)}`;
-
-    const presenceChannel = supabase.channel("online-presence-room", {
-      config: {
-        presence: { key: presenceKey },
-      },
-    });
-
-    const syncPresenceState = () => {
-      const state = presenceChannel.presenceState();
-      const activeIds = new Set<string>();
-      Object.values(state).forEach((presences: any) => {
-        presences.forEach((p: any) => {
-          if (p.userId) activeIds.add(p.userId);
-        });
-      });
-      setOnlineUserIds(activeIds);
-    };
-
-    presenceChannel
-      .on("presence", { event: "sync" }, syncPresenceState)
-      .on("presence", { event: "join" }, syncPresenceState)
-      .on("presence", { event: "leave" }, syncPresenceState)
-      .subscribe(async (status) => {
-        if (status === "SUBSCRIBED" && currentUser?.id) {
-          await presenceChannel.track({
-            userId: currentUser.id,
-            name: currentUser.name,
-            role: currentUser.role,
-            onlineAt: new Date().toISOString(),
-          });
-        }
-      });
-
+    if (!currentUser || currentUser.passwordChangeRequired) { setOnlineUserIds(new Set()); return; }
+    let mounted = true;
+    async function syncPresence() {
+      try {
+        const response = await fetch("/api/presence", { cache: "no-store" });
+        const result = await response.json();
+        if (!response.ok || !result.success) throw new Error(result.message || "Unable to read presence");
+        if (mounted) setOnlineUserIds(new Set((result.data ?? []).map((entry: { id: string }) => entry.id)));
+      } catch (error) { console.error("Presence sync failed:", error); }
+    }
+    async function heartbeat() {
+      try {
+        const response = await fetch("/api/presence", { method: "POST", cache: "no-store" });
+        if (!response.ok) throw new Error("Presence heartbeat failed");
+      } catch (error) { console.error("Presence heartbeat failed:", error); }
+    }
+    void heartbeat(); void syncPresence();
+    const heartbeatInterval = window.setInterval(() => { void heartbeat(); }, 20000);
+    const pollInterval = window.setInterval(() => { void syncPresence(); }, 30000);
     return () => {
-      supabase.removeChannel(presenceChannel);
+      mounted = false; window.clearInterval(heartbeatInterval); window.clearInterval(pollInterval);
+      void fetch("/api/presence", { method: "DELETE", keepalive: true }).catch(console.error);
     };
   }, [currentUser]);
 
@@ -443,14 +275,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       payload_delta,
     };
     setAuditLogs(prev => [entry, ...prev]);
-    // Persist to Supabase (fire-and-forget)
+    // Persist audit events in PostgreSQL.
     appendAuditLog(entry).catch(console.error);
   }, [currentUser]);
 
   // ── Auth ─────────────────────────────────────────────────────────────────
   const login = useCallback((user: CurrentUser) => {
     setCurrentUser(user);
-    addLog("USER_LOGIN", `User ${user.name} logged in as ${user.role}`);
+    if (!user.passwordChangeRequired) {
+      addLog("USER_LOGIN", `User ${user.name} logged in as ${user.role}`);
+    }
   }, [addLog]);
 
   const updateUserProfile = useCallback((patch: { name?: string; avatarUrl?: string }) => {
@@ -464,20 +298,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [currentUser]);
 
   const logout = useCallback(async () => {
-    const supabase = createClient();
-
-    try {
-      const { error } = await supabase.auth.signOut();
-      if (error) {
-        console.error("Supabase signOut failed:", error.message);
-      }
-    } catch (error) {
-      console.error("Logout failed:", error);
-    }
-
-    addLog("USER_LOGOUT", `User ${currentUser?.name ?? "unknown"} logged out`);
+    const response = await fetch("/api/auth/logout", { method: "POST", cache: "no-store" });
+    const result = await response.json();
+    if (!response.ok || !result.success) throw new Error(result.message || "Unable to log out.");
     setCurrentUser(null);
-  }, [addLog, currentUser]);
+  }, []);
 
   // ── Staff ───────────────────────────────────────────────────────────────
   const addStaff = useCallback(({ name, email, role }: { name: string; email: string; role: Role }) => {
@@ -490,7 +315,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       joinedAt: new Date().toISOString(),
     };
     setStaffProfiles(prev => [...prev, newStaff]);
-    insertStaffProfile(newStaff).catch(console.error);
+    insertStaffProfile(newStaff).catch((error) => {
+      console.error("Failed to save staff profile:", error);
+      setStaffProfiles(prev => prev.filter(profile => profile.id !== newStaff.id));
+    });
     addLog("ADD_STAFF", `Added staff ${name} as ${role}`);
   }, [addLog]);
 
@@ -531,11 +359,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const newBatch: StockBatch = { ...form, id: newBatchId };
 
     try {
-      // 1. Mandatory database-first insert into Supabase inventory table
+      // 1. Mandatory database-first insert into PostgreSQL inventory table
       const confirmedBatch = await insertInventoryBatch(newBatch);
       addLog("RECEIVE_SHIPMENT", `Received shipment of ${form.drugName} — ${form.quantity} units`);
 
-      // 2. Only after Supabase confirms the insert, update local state
+      // 2. Only after PostgreSQL confirms the insert, update local state
       setInventory(prev => {
         if (prev.some(b => b.id === confirmedBatch.id)) {
           return prev.map(b => b.id === confirmedBatch.id ? confirmedBatch : b);
@@ -589,7 +417,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       return true;
     } catch (error: any) {
-      console.error("Failed to receive shipment in Supabase:", error);
+      console.error("Failed to receive shipment in PostgreSQL:", error);
       alert(NETWORK_MEDICINE_ERROR_MSG);
       return false;
     }
@@ -664,20 +492,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const completeSale = useCallback(async (sale: Omit<SaleRecord, "id" | "timestamp">): Promise<boolean> => {
     if (saleInFlight.current) return false;
     saleInFlight.current = true;
-    const supabase = createClient();
-    let authUserId: string | undefined = undefined;
-    try {
-      const { data: authData } = await supabase.auth.getUser();
-      if (authData?.user?.id) {
-        authUserId = authData.user.id;
-      }
-    } catch (e) {
-      console.warn("completeSale auth.getUser error:", e);
-    }
-
-    const cId = sale.cashierId || authUserId || currentUser?.id || undefined;
+    const cId = sale.cashierId || currentUser?.id || undefined;
     const cName = sale.cashierName || (cId ? staffProfiles.find(s => s.id === cId)?.name : undefined) || currentUser?.name || "Cashier";
-    const sId = sale.salespersonId || (currentUser?.role === "pharmacist" ? (currentUser?.id || authUserId) : undefined) || cId;
+    const sId = sale.salespersonId || (currentUser?.role === "pharmacist" ? currentUser.id : undefined) || cId;
     const pName = sale.pharmacistName || (sId ? staffProfiles.find(s => s.id === sId)?.name : undefined) || cName;
 
     // Stable sale ID for idempotency protection across retries
@@ -692,7 +509,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       cashierName: cName,
     };
 
-    // ── ATOMIC STEP 1: Verify & deduct stock in Supabase first with sufficiency guard ──
+    // ── ATOMIC STEP 1: Verify and deduct stock in PostgreSQL first ────────────
     const deductedBatches: { batchId: string; amount: number }[] = [];
     try {
       for (const item of sale.items) {
@@ -712,10 +529,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // ── ATOMIC STEP 2: Save completed sale to Supabase ──
+      // ── ATOMIC STEP 2: Save completed sale to PostgreSQL ──────────────────────
       const confirmedSale = await insertCompletedSale(record);
 
-      // ── CONFIRMED SUCCESS: Update local UI state ONLY after Supabase confirmation ──
+      // ── CONFIRMED SUCCESS: Update local UI state only after database confirmation
       setCompletedSales(prev => {
         const map = new Map<string, SaleRecord>();
         [confirmedSale, ...prev].forEach(s => map.set(s.id, s));
@@ -801,7 +618,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       cashierName: currentUser?.name,
     };
 
-    // ── ATOMIC STEP 1: Verify & deduct stock in Supabase first ──
+    // ── ATOMIC STEP 1: Verify and deduct stock in PostgreSQL first ────────────
     const deductedBatches: { batchId: string; amount: number }[] = [];
     try {
       for (const item of cart) {
@@ -820,10 +637,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // ── ATOMIC STEP 2: Save completed sale to Supabase ──
+      // ── ATOMIC STEP 2: Save completed sale to PostgreSQL ──────────────────────
       const confirmedSale = await insertCompletedSale(record);
 
-      // ── CONFIRMED SUCCESS: Update local UI state ONLY after Supabase confirmation ──
+      // ── CONFIRMED SUCCESS: Update local UI state only after database confirmation
       setCompletedSales(prev => {
         const map = new Map<string, SaleRecord>();
         [confirmedSale, ...prev].forEach(s => map.set(s.id, s));
@@ -943,7 +760,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return prev;
     });
 
-    // 5. Restore stock in Supabase database atomically by exact qtyToRestore
+    // 5. Restore stock in PostgreSQL by the exact quantity to restore
     restoreCatalogStock(catalogId, qtyToRestore).catch(console.error);
 
     addLog("CUSTOMER_CART_UPDATED", `Customer removed ${cartItem.drugName} (qty: ${qtyToRestore}) from cart — stock restored`);
@@ -1058,24 +875,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const uploadCustomerPrescription = useCallback(
-    (upload: Omit<CustomerPrescriptionUpload, "id" | "status" | "uploadedAt">) => {
+    (upload: Omit<CustomerPrescriptionUpload, "id" | "status" | "uploadedAt"> & { id?: string; uploadedAt?: string }) => {
       const newUpload: CustomerPrescriptionUpload = {
         ...upload,
-        id: newId("rxup"),
+        id: upload.id ?? newId("rxup"),
         status: "pending_review",
-        uploadedAt: new Date().toISOString(),
+        uploadedAt: upload.uploadedAt ?? new Date().toISOString(),
       };
       setUploadedPrescriptions(prev => [newUpload, ...prev]);
-      insertUploadedPrescription({
-        id: newUpload.id,
-        fileName: newUpload.fileName,
-        fileUrl: newUpload.fileUrl,
-        doctorName: newUpload.doctorName,
-        targetDrugName: newUpload.targetDrugName,
-        patientNotes: newUpload.patientNotes,
-        userId: currentUser?.id,
-        requestedQuantity: newUpload.requestedQuantity || 1,
-      }).catch(console.error);
       addLog("PRESCRIPTION_UPLOADED", `Customer uploaded Rx: ${upload.fileName} (Qty: ${upload.requestedQuantity || 1}) — Dr. ${upload.doctorName}`);
 
       const reqQty = upload.requestedQuantity || 1;
@@ -1144,11 +951,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     };
 
     try {
-      // 1. Mandatory database-first insert into Supabase inventory table
+      // 1. Mandatory database-first insert into PostgreSQL inventory table
       const confirmedBatch = await insertInventoryBatch(newBatch);
       addLog("CATALOG_ITEM_ADDED", `Admin added new medicine: ${item.drugName} (${item.category})`);
 
-      // 2. Only after Supabase confirms the insert, update local inventory state
+      // 2. Only after PostgreSQL confirms the insert, update local inventory state
       setInventory(prev => {
         if (prev.some(b => b.id === confirmedBatch.id)) {
           return prev.map(b => b.id === confirmedBatch.id ? confirmedBatch : b);
@@ -1166,7 +973,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
       return true;
     } catch (error: any) {
-      console.error("Failed to add medicine in Supabase:", error);
+      console.error("Failed to add medicine in PostgreSQL:", error);
       alert(NETWORK_MEDICINE_ERROR_MSG);
       return false;
     }
@@ -1262,14 +1069,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       createdBy: currentUser.id,
       createdAt: now,
     };
-    // Optimistic local update — Supabase realtime will sync to all other devices
+    // Optimistic local update; authenticated polling syncs other devices.
     setInPersonOrders(prev => [order, ...prev]);
-    // Persist to Supabase pharmacy_orders so cashier sees it on any device
+    // Persist the order so cashiers see it after refresh.
     const { error, created_at: dbCreatedAt } = await insertPharmacyOrder(order);
     if (error) {
       // Roll back optimistic update so pharmacist knows it failed
       setInPersonOrders(prev => prev.filter(o => o.id !== orderId));
-      console.error("createInPersonOrder: Supabase insert failed:", error);
+      console.error("createInPersonOrder: PostgreSQL insert failed:", error);
       alert(`Failed to send order to cashier: ${error}`);
       return false;
     }
@@ -1290,7 +1097,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       receivedBy: currentUser.id,
       receivedAt: now,
     } : o));
-    // Persist to Supabase pharmacy_orders — all devices will sync via realtime
+    // Persist to PostgreSQL; other devices synchronize by polling.
     updatePharmacyOrderStatus(orderId, "ready_for_checkout", {
       receivedBy: currentUser.id,
       receivedAt: now,
@@ -1318,8 +1125,24 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const existingSaleId = order.saleId ?? null;
     if (existingSaleId) {
       // Check if sale already confirmed in DB
-      const existingSale = await fetchCompletedSaleById(existingSaleId).catch(() => null);
+      let existingSale: SaleRecord | null;
+      try {
+        existingSale = await fetchCompletedSaleById(existingSaleId);
+      } catch (error) {
+        console.error("Could not verify existing sale:", error);
+        alert(NETWORK_SALE_ERROR_MSG);
+        return false;
+      }
       if (existingSale) {
+        const completion = await updatePharmacyOrderStatus(orderId, "completed", {
+          completedAt: order.completedAt || now,
+          saleId: existingSaleId,
+        });
+        if (completion.error) {
+          console.error("Could not finalize pharmacy order:", completion.error);
+          alert(NETWORK_SALE_ERROR_MSG);
+          return false;
+        }
         setInPersonOrders(prev => prev.map(o => o.id === orderId ? {
           ...o, status: "completed", completedAt: o.completedAt || now, saleId: existingSaleId,
         } : o));
@@ -1357,9 +1180,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       cashierName: cashierProfile?.name,
     };
 
-    // ── ATOMIC STEP 2: Deduct stock in Supabase first with sufficiency guard ──
+    // ── ATOMIC STEP 2: Deduct stock in PostgreSQL with sufficiency guard ──────
     const deductedBatches: { batchId: string; amount: number }[] = [];
+    let orderClaimed = false;
+    let saleCommitted = false;
     try {
+      const claim = await claimPharmacyOrder(orderId, targetSaleId);
+      if (!claim.claimed) throw new Error(claim.error || "This order is already being checked out.");
+      orderClaimed = true;
+
       for (const item of order.items) {
         if (item.id && item.quantity > 0) {
           const deductRes = await deductInventoryStock(item.id, item.quantity);
@@ -1376,20 +1205,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       }
 
-      // ── ATOMIC STEP 3: Save completed sale to Supabase ──
+      // ── ATOMIC STEP 3: Save completed sale to PostgreSQL ──────────────────────
       const confirmedSale = await insertCompletedSale(saleRecord);
+      saleCommitted = true;
 
-      // ── ATOMIC STEP 4: Mark pharmacy order completed in Supabase ──
+      // ── ATOMIC STEP 4: Mark pharmacy order completed in PostgreSQL ────────────
       const { error: updateErr } = await updatePharmacyOrderStatus(orderId, "completed", {
         completedAt: now,
         saleId: confirmedSale.id,
       });
 
       if (updateErr) {
-        console.warn("[completeInPersonOrder] pharmacy_order status update warning:", updateErr);
+        throw new Error(`Sale saved but pharmacy order completion failed: ${updateErr}`);
       }
 
-      // ── CONFIRMED SUCCESS: Update local UI states ONLY after Supabase confirmation ──
+      // ── CONFIRMED SUCCESS: Update local UI state only after database confirmation
       setInPersonOrders(prev => prev.map(o => o.id === orderId ? {
         ...o, status: "completed", completedAt: now, saleId: confirmedSale.id,
       } : o));
@@ -1424,9 +1254,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return true;
     } catch (err: any) {
       console.error("[completeInPersonOrder] Transaction failed, rolling back stock:", err);
-      // Rollback any stock deducted prior to failure
-      for (const batch of deductedBatches) {
-        await restoreInventoryStock(batch.batchId, batch.amount).catch(console.error);
+      if (!saleCommitted) {
+        if (orderClaimed) {
+          await releasePharmacyOrderSaleClaim(orderId, targetSaleId).catch(console.error);
+        }
+        for (const batch of deductedBatches) {
+          await restoreInventoryStock(batch.batchId, batch.amount).catch(console.error);
+        }
+      } else {
+        setInPersonOrders(prev => prev.map(o => o.id === orderId ? { ...o, saleId: targetSaleId } : o));
       }
       alert(NETWORK_SALE_ERROR_MSG);
       return false;
@@ -1436,7 +1272,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const cancelInPersonOrder = useCallback((orderId: string) => {
     // Optimistic local update
     setInPersonOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: "cancelled" } : o));
-    // Persist to Supabase pharmacy_orders — syncs to all devices via realtime
+    // Persist the status change; other devices synchronize by polling.
     updatePharmacyOrderStatus(orderId, "cancelled").catch(console.error);
     addLog("IN_PERSON_ORDER_CANCELLED", `Order ${orderId} was cancelled`);
   }, [addLog]);
@@ -1483,7 +1319,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setUploadedPrescriptions(prev =>
         prev.map(u => u.id === uploadId ? { ...u, status: "rejected" } : u)
       );
-      updateUploadedPrescriptionStatus(uploadId, "rejected").catch(console.error);
+      updateUploadedPrescriptionStatus(uploadId, "rejected", reason).catch(console.error);
       addLog("PRESCRIPTION_REJECTED", `Pharmacist rejected prescription upload ${uploadId}${reason ? `: ${reason}` : ""}`);
     },
     [addLog]
@@ -1491,8 +1327,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   // ── Dashboard Refresh ────────────────────────────────────────────────────
   const refreshDashboardData = useCallback(async () => {
-    try {
-      const [inv, rx, logs, cat, orders, sales, staff, uploadedRx, pharmacyOrders] = await Promise.all([
+    const results = await Promise.allSettled([
         fetchInventory(),
         fetchPrescriptions(),
         fetchAuditLogs(),
@@ -1503,18 +1338,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         fetchUploadedPrescriptions(),
         fetchPharmacyOrders(),
       ]);
-      setInventory(inv);
-      setPrescriptions(rx);
-      setAuditLogs(logs);
-      setCatalog(cat);
-      setCustomerOrders(orders);
-      setCompletedSales(sales);
-      setStaffProfiles(staff);
-      setUploadedPrescriptions(uploadedRx);
-      setInPersonOrders(pharmacyOrders);
-    } catch (e) {
-      console.warn("Dashboard refresh failed:", e);
-    }
+    const [inv, rx, logs, cat, orders, sales, staff, uploadedRx, pharmacyOrders] = results;
+    if (inv.status === "fulfilled") setInventory(inv.value);
+    if (rx.status === "fulfilled") setPrescriptions(rx.value);
+    if (logs.status === "fulfilled") setAuditLogs(logs.value);
+    if (cat.status === "fulfilled") setCatalog(cat.value);
+    if (orders.status === "fulfilled") setCustomerOrders(orders.value);
+    if (sales.status === "fulfilled") setCompletedSales(sales.value);
+    if (staff.status === "fulfilled") setStaffProfiles(staff.value);
+    if (uploadedRx.status === "fulfilled") setUploadedPrescriptions(uploadedRx.value);
+    if (pharmacyOrders.status === "fulfilled") setInPersonOrders(pharmacyOrders.value);
 
   }, []);
 

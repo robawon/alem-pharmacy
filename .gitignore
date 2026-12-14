@@ -7,3 +7,27 @@ out
 npm-debug.log*
 
 .vercel
+
+# Environment and secrets
+.env.*
+!.env.example
+
+# Local database backups and test files
+backup_*.sql
+*.dump
+test-connection.sql
+
+# Local Supabase files
+supabase/.temp/
+
+# Local AI/editor configuration
+.agents/
+.claude/
+.cursor/
+.devin/
+
+# Generated Prisma client
+/generated/
+
+# Local migration and testing scripts
+/scripts/

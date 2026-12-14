@@ -10,7 +10,7 @@ import { Badge } from "@/components/ui/badge";
 import { AdminResetPasswordModal, TargetUser } from "@/components/admin/AdminResetPasswordModal";
 
 export default function AdminStaffPage() {
-  const { staffProfiles } = useStore();
+  const { staffProfiles, refreshDashboardData } = useStore();
   const [resetModalOpen, setResetModalOpen] = useState(false);
   const [selectedUser, setSelectedUser] = useState<TargetUser | null>(null);
 
@@ -98,6 +98,7 @@ export default function AdminStaffPage() {
         isOpen={resetModalOpen}
         onClose={() => setResetModalOpen(false)}
         targetUser={selectedUser}
+        onSuccess={() => { void refreshDashboardData(); }}
       />
     </AppShell>
   );

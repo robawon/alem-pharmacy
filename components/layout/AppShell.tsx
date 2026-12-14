@@ -54,8 +54,14 @@ export function AppShell({
   // Active role based on current path or user preference
   const effectiveRole = currentUser?.role || requiredRole;
 
+  useEffect(() => {
+    if (currentUser?.passwordChangeRequired && pathname !== "/change-password") {
+      router.replace("/change-password");
+    }
+  }, [currentUser?.passwordChangeRequired, pathname, router]);
+
   // Show loading screen while DB data is being fetched
-  if (!dbReady) {
+  if (!dbReady || (currentUser?.passwordChangeRequired && pathname !== "/change-password")) {
     return (
       <div className="flex min-h-screen flex-col items-center justify-center bg-background p-4">
         <div className="flex flex-col items-center gap-4 text-center animate-pulse">

@@ -3,7 +3,6 @@
 import { useRef, useState } from "react";
 import Image from "next/image";
 import { Camera, Loader2 } from "lucide-react";
-import { createClient } from "@/lib/supabase/client";
 
 interface ProfileAvatarProps {
   src?: string;
@@ -35,31 +34,18 @@ export function ProfileAvatar({ src, name, size = 96, onUploaded, className = ""
 
     setUploading(true);
     try {
-      const supabase = createClient();
-      const fileExt = file.name.split(".").pop() || "jpg";
-      const fileName = `${Date.now()}-${Math.random().toString(36).slice(2)}.${fileExt}`;
-      const filePath = `avatars/${fileName}`;
-
-      const { error: uploadError } = await supabase.storage
-        .from("avatars")
-        .upload(filePath, file, { upsert: false });
-
-      if (uploadError) throw uploadError;
-
-      const { data: urlData } = supabase.storage.from("avatars").getPublicUrl(filePath);
-      const publicUrl = urlData?.publicUrl;
-
-      if (!publicUrl) throw new Error("Could not generate public URL.");
-
-      setPreview(publicUrl);
-      onUploaded?.(publicUrl);
+      const form = new FormData();
+      form.set("file", file);
+      const response = await fetch("/api/files/avatars", { method: "POST", body: form });
+      const result = await response.json();
+      if (!response.ok || !result.success || !result.data?.url) {
+        throw new Error(result.message || "Unable to save profile image.");
+      }
+      setPreview(result.data.url);
+      onUploaded?.(result.data.url);
     } catch (err) {
       console.error("Avatar upload failed:", err);
-      // Fallback: use local object URL so the UI still works without storage bucket
-      const localUrl = URL.createObjectURL(file);
-      setPreview(localUrl);
-      onUploaded?.(localUrl);
-      alert("Profile picture set successfully.");
+      alert(err instanceof Error ? err.message : "Unable to save profile image.");
     } finally {
       setUploading(false);
       if (fileInputRef.current) fileInputRef.current.value = "";

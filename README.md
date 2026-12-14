@@ -1,103 +1,57 @@
-# Alem Pharmacy Management System (PMS)
+# Alem Pharmacy PMS
 
-A multi-page, multi-role Next.js (App Router) application demo for a pharmacy's
-clinical, retail, and inventory operations, with an in-memory, append-only
-audit log architecture.
+A multi-role pharmacy management system built with Next.js 14, React 18,
+TypeScript, PostgreSQL, and Prisma 7. PostgreSQL is the application database;
+authentication uses bcrypt password hashes and an HttpOnly JWT session cookie.
 
-## Stack
+## Local setup
 
-- **Next.js 14** (App Router) + TypeScript
-- **Tailwind CSS** with a dark clinical color palette matching the provided
-  Stitch mockups (`/mnt/user-data/uploads` reference designs: login, dashboard,
-  executive, pharmacist, pos, inventory, security)
-- **shadcn/ui**-style components (Button, Card, Dialog, Select, Table, Badge,
-  Input, Label, Textarea) built on Radix primitives
-- **lucide-react** icons
-- **Supabase** — schema + client stub included for when you want real
-  persistence (see below); the running demo does not require it
+1. Start the existing PostgreSQL service and configure `DATABASE_URL`.
+2. Set `SESSION_SECRET` to a strong, private value.
+3. Install dependencies and generate Prisma Client:
 
-## Getting started
+   ```bash
+   npm install
+   npx prisma generate
+   npm run dev
+   ```
 
-```bash
-npm install
-npm run dev
-```
+4. Open http://localhost:3000 and sign in.
 
-Open http://localhost:3000 — you'll be redirected to `/login`.
+Do not run `prisma migrate reset`, `prisma db push`, or destructive SQL against
+an existing database. Back up the database and review any migration before
+applying it.
 
-## How the demo works
+## Optional configuration
 
-There is no real backend. All state (`inventory`, `staffProfiles`,
-`prescriptions`, `auditLogs`, `cart`, `currentUser`) lives in a single React
-Context + `useReducer` store at `lib/store.tsx`. Every mutating action —
-approving a prescription, receiving a shipment, suspending a staff member,
-completing a sale — **appends** a new entry to `auditLogs`. Existing entries
-are never edited or removed, mirroring an immutable audit log design.
+- Password recovery email requires `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`,
+  `SMTP_PASSWORD`, `SMTP_FROM`, and `APP_URL` (or `NEXT_PUBLIC_APP_URL`).
+  Recovery reports a configuration error until these are set.
+- Uploaded avatars and prescription files are stored under `DATA_DIR`; if it is
+  unset, the default is `data/uploads` in the application directory. Production
+  deployments must mount persistent storage there and back it up separately
+  from PostgreSQL.
 
-### Routing
+## Roles
 
-| Role | Route |
+| Role | Workspace |
 |---|---|
 | Admin | `/admin` |
 | Pharmacist | `/pharmacist` |
 | Cashier | `/pos` |
-| Inventory Clerk | `/inventory` |
+| Inventory | `/inventory` |
 | Customer | `/portal` |
 
-`/login` has a role toggle bar for quickly switching between the five demo
-identities. Signing in fires a `USER_LOGIN` audit event and routes to the
-matching workspace. Each workspace route checks `currentUser.role` and
-bounces back to `/login` if it doesn't match — a lightweight client-side
-stand-in for real RBAC route guards.
+Customer accounts can sign in after registration. Staff accounts require
+administrator approval. API routes verify the current account and role against
+PostgreSQL rather than trusting browser-supplied role data.
 
-### Audit event catalogue
+## Data and synchronization
 
-| Action | `action_type` |
-|---|---|
-| Sign in | `USER_LOGIN` |
-| Add staff member | `STAFF_REGISTERED` |
-| Change role | `ROLE_CHANGED` |
-| Suspend / activate account | `ACCOUNT_SUSPENDED` / `ACCOUNT_ACTIVATED` |
-| Export audit logs | `AUDIT_LOG_EXPORTED` |
-| Verify prescription | `PRESCRIPTION_VERIFIED` |
-| Reject prescription | `PRESCRIPTION_REJECTED` |
-| Quarantine batch | `BATCH_QUARANTINED` |
-| Complete POS sale | `POS_TRANSACTION_COMPLETED` |
-| Receive shipment | `SHIPMENT_RECEIVED` |
-| Dispose expired stock | `STOCK_DISPOSED` |
-
-Every entry carries `timestamp`, `action_type`, `user_id`, `user_role`, and a
-human-readable `payload_delta`, exactly as specified.
-
-## Moving to real persistence
-
-`supabase/schema.sql` defines the production table shapes (`profiles`,
-`stock_batches`, `prescriptions`, `audit_logs`) with row-level security
-policies enforcing role-based access, plus an `audit_logs` table that has no
-`UPDATE`/`DELETE` policy for any role — RLS default-denies both, making the
-log immutable at the database layer. `lib/supabase/client.ts` is a ready-to-use
-browser client stub (reads `NEXT_PUBLIC_SUPABASE_URL` /
-`NEXT_PUBLIC_SUPABASE_ANON_KEY`) that isn't wired into the store yet — swap the
-reducer's in-memory updates for Supabase calls when you're ready.
-
-## Project structure
-
-```
-app/
-  login/page.tsx        Master login + role switcher
-  admin/page.tsx         System Admin Dashboard
-  pharmacist/page.tsx    Pharmacist Workstation
-  pos/page.tsx           Cashier Point of Sale
-  inventory/page.tsx     Stock & Batch Control
-  portal/page.tsx        Customer self-service portal
-components/
-  ui/                    shadcn-style primitives
-  layout/AppShell.tsx    Sidebar shell + role guard, shared by every workspace
-  audit/AuditLogPanel.tsx
-  admin/ pharmacist/ pos/ inventory/   Feature-specific widgets & modals
-lib/
-  store.tsx              Global state + reducer + audit logging
-  types.ts, mock-data.ts, csv.ts, utils.ts
-  supabase/client.ts
-supabase/schema.sql
-```
+Inventory, staff, catalog, sales, orders, prescriptions, audit events, and
+presence use PostgreSQL-backed API routes. Clients refresh state by polling;
+uploaded documents use authenticated local-file routes. The old `supabase/`
+schema folder, if present, is retained only as historical migration material
+and is not part of the running application. In particular,
+`supabase/reset_and_seed_admin.sql` and `supabase/production_reset.sql` are
+legacy destructive scripts; do not run them against the preserved database.

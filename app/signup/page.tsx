@@ -9,7 +9,6 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
-import { createClient } from "@/lib/supabase/client";
 
 const roleOptions = [
   { value: "customer", label: "Customer" },
@@ -51,52 +50,19 @@ export default function SignUpPage() {
     setIsSubmitting(true);
 
     try {
-      const supabase = createClient();
-
-      const { data: authData, error: signUpError } = await supabase.auth.signUp({
-        email: email.trim(),
-        password,
-        options: {
-          data: {
-            full_name: fullName.trim(),
-            role: selectedRole,
-          },
-          emailRedirectTo: `${window.location.origin}/auth/callback?next=%2Fportal`,
-        },
+      const response = await fetch("/api/auth/signup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: fullName.trim(), email: email.trim(), password, role: selectedRole }),
       });
-
-      if (signUpError) {
-        throw signUpError;
-      }
-
-      if (!authData.user) {
-        throw new Error("Account creation did not return a user.");
-      }
-
-      const { error: profileError } = await supabase.from("staff_profiles").upsert(
-        {
-          id: authData.user.id,
-          name: fullName.trim(),
-          email: email.trim(),
-          role: selectedRole,
-          status: "active",
-          is_verified: selectedRole === "customer" || (selectedRole as string) === "admin",
-          is_active: true,
-          joined_at: new Date().toISOString(),
-        },
-        { onConflict: "id" }
-      );
-
-      if (profileError) {
-        throw profileError;
-      }
-
-      setSuccess("Account created successfully. Check your email to confirm sign-up, then sign in.");
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Sign up failed.");
+      setSuccess(result.message);
       setFullName("");
       setEmail("");
       setPassword("");
 
-      setTimeout(() => router.push("/"), 1200);
+      setTimeout(() => router.push("/login"), 1200);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Sign up failed. Please try again.";
       setError(message);

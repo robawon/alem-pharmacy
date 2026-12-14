@@ -1,0 +1,227 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model audit_logs {
+  id            String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  timestamp     DateTime @default(now()) @db.Timestamptz(6)
+  action_type   String
+  user_id       String   @default("system")
+  user_role     String   @default("admin")
+  payload_delta String
+  performed_by  String?  @db.Uuid
+  table_name    String?
+  record_id     String?  @db.Uuid
+
+  @@index([timestamp])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model catalog_items {
+  id           String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  drug_name    String
+  generic_name String
+  dosage       String
+  category     String
+  is_rx        Boolean  @default(false)
+  unit_price   Decimal  @db.Decimal(10, 2)
+  quantity     Int      @default(0)
+  in_stock     Boolean  @default(true)
+  image_url    String?
+  created_at   DateTime @default(now()) @db.Timestamptz(6)
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model completed_sales {
+  id                                                            String          @id @default(dbgenerated("(gen_random_uuid())::text"))
+  items                                                         Json            @default("[]")
+  subtotal                                                      Decimal         @db.Decimal(10, 2)
+  discount                                                      Json?
+  discount_amount                                               Decimal         @default(0) @db.Decimal(10, 2)
+  tax                                                           Decimal         @default(0) @db.Decimal(10, 2)
+  total                                                         Decimal         @default(0) @db.Decimal(10, 2)
+  payment_method                                                String
+  amount_tendered                                               Decimal         @db.Decimal(10, 2)
+  change_due                                                    Decimal         @default(0) @db.Decimal(10, 2)
+  timestamp                                                     DateTime        @default(now()) @db.Timestamptz(6)
+  salesperson_id                                                String?
+  cashier_id                                                    String?
+  staff_profiles_completed_sales_cashier_idTostaff_profiles     staff_profiles? @relation("completed_sales_cashier_idTostaff_profiles", fields: [cashier_id], references: [id], onUpdate: NoAction, map: "fk_completed_sales_cashier")
+  staff_profiles_completed_sales_salesperson_idTostaff_profiles staff_profiles? @relation("completed_sales_salesperson_idTostaff_profiles", fields: [salesperson_id], references: [id], onUpdate: NoAction, map: "fk_completed_sales_salesperson")
+
+  @@index([timestamp])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model customer_orders {
+  id                     String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  patient_name           String
+  items                  String[] @default([])
+  is_rx                  Boolean  @default(false)
+  status                 String   @default("placed")
+  created_at             DateTime @default(now()) @db.Timestamptz(6)
+  updated_at             DateTime @default(now()) @db.Timestamptz(6)
+  pickup_ready           Boolean  @default(false)
+  contact_full_name      String?
+  contact_phone          String?
+  contact_email          String?
+  contact_address        String?
+  contact_notes          String?
+  prescription_file_name String?
+  prescription_notes     String?
+  user_id                String?
+  pharmacist_viewed      Boolean  @default(false)
+
+  @@index([status, created_at])
+  @@index([user_id, created_at])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model inventory {
+  id               String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  drug_name        String
+  batch_number     String
+  expiry_date      DateTime @db.Date
+  safety_threshold Int      @default(50)
+  unit_price       Decimal  @db.Decimal(10, 2)
+  quantity         Int      @default(0)
+  quarantined      Boolean  @default(false)
+  created_at       DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([expiry_date])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model pharmacy_orders {
+  id                String    @id
+  patient_name      String
+  items             Json      @default("[]")
+  subtotal          Decimal   @default(0) @db.Decimal
+  tax               Decimal   @default(0) @db.Decimal
+  total             Decimal   @default(0) @db.Decimal
+  status            String    @default("pending_cashier")
+  created_by        String?
+  created_at        DateTime  @default(now()) @db.Timestamptz(6)
+  received_by       String?
+  received_at       DateTime? @db.Timestamptz(6)
+  completed_at      DateTime? @db.Timestamptz(6)
+  sale_id           String?
+  pharmacist_viewed Boolean   @default(false)
+
+  @@index([status, created_at])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model prescriptions {
+  id                String    @id @default(dbgenerated("(gen_random_uuid())::text"))
+  patient_name      String
+  doctor_name       String
+  patient_history   String[]  @default([])
+  drug_name         String
+  batch_id          String?
+  dosage            String
+  prescription_text String
+  conflict_warning  String?
+  status            String    @default("pending")
+  rejection_reason  String?
+  created_at        DateTime  @default(now()) @db.Timestamptz(6)
+  verified_at       DateTime? @db.Timestamptz(6)
+  rejected_at       DateTime? @db.Timestamptz(6)
+
+  @@index([status, created_at])
+}
+
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model staff_profiles {
+  id                                                             String            @id @default(dbgenerated("(gen_random_uuid())::text"))
+  name                                                           String
+  email                                                          String            @unique
+  role                                                           String
+  status                                                         String            @default("active")
+  joined_at                                                      DateTime          @default(now()) @db.Timestamptz(6)
+  is_verified                                                    Boolean           @default(false)
+  is_active                                                      Boolean           @default(true)
+  avatar_url                                                     String?
+  completed_sales_completed_sales_cashier_idTostaff_profiles     completed_sales[] @relation("completed_sales_cashier_idTostaff_profiles")
+  completed_sales_completed_sales_salesperson_idTostaff_profiles completed_sales[] @relation("completed_sales_salesperson_idTostaff_profiles")
+  user_credentials                                               user_credentials?
+  user_presence                                                  user_presence?
+  user_password_resets                                           user_password_resets?
+
+  @@index([status, is_verified])
+}
+
+/// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
+/// This model contains row level security and requires additional setup for migrations. Visit https://pris.ly/d/row-level-security for more info.
+model uploaded_prescriptions {
+  id               String   @id @default(dbgenerated("(gen_random_uuid())::text"))
+  file_name        String
+  file_url         String?
+  doctor_name      String
+  target_drug_name String?
+  patient_notes    String?
+  status           String   @default("pending_review")
+  uploaded_at      DateTime @default(now()) @db.Timestamptz(6)
+  user_id          String?
+  requested_quantity Int @default(1)
+
+  @@index([user_id, uploaded_at])
+  @@index([status, uploaded_at])
+}
+
+model user_presence {
+  staff_id       String        @id
+  last_seen_at   DateTime      @default(now()) @db.Timestamptz(6)
+  staff_profiles staff_profiles @relation(fields: [staff_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([last_seen_at])
+}
+
+model user_password_resets {
+  staff_id       String        @id
+  token_hash     String        @unique
+  expires_at     DateTime      @db.Timestamptz(6)
+  created_at     DateTime      @default(now()) @db.Timestamptz(6)
+  staff_profiles staff_profiles @relation(fields: [staff_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+
+  @@index([expires_at])
+}
+
+model user_credentials {
+  id                       String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  staff_id                 String         @unique
+  password_hash            String
+  password_change_required Boolean        @default(false)
+  created_at               DateTime       @default(now()) @db.Timestamptz(6)
+  updated_at               DateTime       @default(now()) @db.Timestamptz(6)
+  staff_profiles           staff_profiles @relation(fields: [staff_id], references: [id], onDelete: Cascade, onUpdate: NoAction)
+}
+
+enum prescription_status {
+  pending
+  verified
+  rejected
+  dispensed
+}
+
+enum user_role {
+  admin
+  pharmacist
+  cashier
+  inventory_clerk
+  customer
+}

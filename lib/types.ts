@@ -18,11 +18,12 @@ export interface CurrentUser {
   name: string;
   role: Role;
   avatarUrl?: string;
+  passwordChangeRequired?: boolean;
 }
 
 /**
  * Immutable audit log entry. Once appended, entries are never edited or removed
- * from the array — mirrors the append-only design of the Supabase `audit_logs` table,
+ * from the array — mirrors the append-only design of the PostgreSQL `audit_logs` table,
  * which in production is protected by a Postgres rule / RLS policy disallowing
  * UPDATE and DELETE for every role, including admin.
  */
@@ -184,4 +185,3 @@ export interface CustomerOrder {
   prescriptionNotes?: string;
   pharmacistViewed?: boolean;
 }
-

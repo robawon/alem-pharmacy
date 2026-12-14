@@ -267,7 +267,7 @@ function MedicineImportContent() {
     return { total, ready, reviewNeeded, existing, newItems };
   }, [extractedItems]);
 
-  // ── 5. FINAL IMPORT COMMIT TO SUPABASE / STORE ────────────────────────────
+  // ── 5. FINAL IMPORT COMMIT TO POSTGRESQL / STORE ───────────────────────────
 
   const handleFinalCommit = async () => {
     // Check if any row has unresolved review flags
@@ -849,7 +849,7 @@ function MedicineImportContent() {
                     Review & Approve Medicines
                   </h2>
                   <p className="text-sm text-slate-400">
-                    Final confirmation before inserting or updating stock batches in Supabase database.
+                    Final confirmation before inserting or updating stock batches in the PostgreSQL database.
                   </p>
                 </div>
 

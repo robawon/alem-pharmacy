@@ -4,12 +4,11 @@ import { useRef, useState } from "react";
 import Link from "next/link";
 import Image from "next/image";
 import { useRouter, useSearchParams } from "next/navigation";
-import { CheckCircle2, Globe, Loader2, Mail, ShieldAlert } from "lucide-react";
+import { CheckCircle2, Loader2, Mail, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { createClient } from "@/lib/supabase/client";
 import { useStore } from "@/lib/store";
 
 const ROLE_ROUTE_MAP: Record<string, string> = {
@@ -43,7 +42,6 @@ export default function LoginPage() {
   const [password, setPassword] = useState("");
   const passwordRef = useRef<HTMLInputElement>(null);
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [isGoogleSubmitting, setIsGoogleSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
   const [showForgotPassword, setShowForgotPassword] = useState(false);
@@ -56,83 +54,6 @@ export default function LoginPage() {
   const { login } = useStore();
 
   const pendingApprovalMessage = searchParams.get("message") === "approval" ? "Your account is pending administrator approval." : null;
-
-  async function navigateToDashboardByProfile(userEmail: string) {
-    const supabase = createClient();
-    const { data: profile, error: profileError } = await supabase
-      .from("staff_profiles")
-      .select("id, name, role, is_verified, is_active, status, email")
-      .eq("email", userEmail)
-      .maybeSingle();
-
-    if (profileError) {
-      throw profileError;
-    }
-
-    let profileData = profile;
-
-    if (!profileData) {
-      // Fallback: If user exists in Auth but not staff_profiles, create default profile on the fly
-      const userRes = await supabase.auth.getUser();
-      const user = userRes.data.user;
-      const userRole = user?.user_metadata?.role || "customer";
-      const userName = user?.user_metadata?.full_name || userEmail.split("@")[0] || "User";
-
-      const { data: newProfile, error: createError } = await supabase
-        .from("staff_profiles")
-        .upsert({
-          id: user?.id || crypto.randomUUID(),
-          email: userEmail,
-          name: userName,
-          role: userRole,
-          status: "active",
-          is_verified: true,
-          is_active: true,
-          joined_at: new Date().toISOString(),
-        })
-        .select()
-        .single();
-
-      if (createError || !newProfile) {
-        // Fallback to in-memory profile if database insert fails
-        profileData = {
-          id: user?.id || "temp-id",
-          name: userName,
-          role: userRole,
-          is_verified: true,
-          is_active: true,
-          status: "active",
-          email: userEmail,
-        };
-      } else {
-        profileData = newProfile;
-      }
-    }
-
-    if (!profileData) {
-      throw new Error("Staff profile not found.");
-    }
-
-    if (profileData.role !== "customer" && profileData.role !== "admin" && profileData.is_verified === false) {
-      throw new Error("Your account is pending administrator approval.");
-    }
-
-    if (profileData.is_active === false || profileData.status === "suspended") {
-      throw new Error("This account has been disabled by the administrator.");
-    }
-
-    const role = profileData.role;
-    const route = ROLE_ROUTE_MAP[role] || "/portal";
-
-    login({
-      id: profileData.id,
-      name: profileData.name,
-      role: profileData.role,
-    });
-
-    router.push(route);
-    router.refresh();
-  }
 
   async function handleSubmit(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -147,47 +68,41 @@ export default function LoginPage() {
     setIsSubmitting(true);
 
     try {
-      const supabase = createClient();
-      let { data, error: signInError } = await supabase.auth.signInWithPassword({
-        email: email.trim(),
-        password,
+      const response = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          email: email.trim(),
+          password,
+        }),
       });
 
-      if (signInError || !data.user) {
-        throw signInError ?? new Error("Unable to sign in with the provided credentials.");
+      const result = await response.json();
+
+      if (!response.ok || !result.success || !result.user) {
+        throw new Error(result.message || "Login failed. Please try again.");
       }
 
-      await navigateToDashboardByProfile(data.user.email ?? email.trim());
+      const user = result.user;
+      const route = user.passwordChangeRequired
+        ? "/change-password"
+        : ROLE_ROUTE_MAP[user.role] || "/portal";
+
+      login({
+        id: user.id,
+        name: user.name,
+        role: user.role,
+        passwordChangeRequired: user.passwordChangeRequired,
+      });
+
+      router.push(route);
+      router.refresh();
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Login failed. Please try again.";
       setError(getFriendlyAuthError(message));
       setIsSubmitting(false);
-    }
-  }
-
-  async function handleGoogleSignIn() {
-    setError(null);
-    setSuccessMessage(null);
-    setIsGoogleSubmitting(true);
-
-    try {
-      const supabase = createClient();
-      const redirectTo = `${window.location.origin}/auth/callback?next=%2Fportal`;
-
-      const { error: oauthError } = await supabase.auth.signInWithOAuth({
-        provider: "google",
-        options: {
-          redirectTo,
-        },
-      });
-
-      if (oauthError) {
-        throw oauthError;
-      }
-    } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Google sign in failed.";
-      setError(getFriendlyAuthError(message));
-      setIsGoogleSubmitting(false);
     }
   }
 
@@ -205,16 +120,14 @@ export default function LoginPage() {
     setIsResetSubmitting(true);
 
     try {
-      const supabase = createClient();
-      const { error } = await supabase.auth.resetPasswordForEmail(normalizedEmail, {
-        redirectTo: `${window.location.origin}/update-password`,
+      const response = await fetch("/api/auth/password-reset", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: normalizedEmail }),
       });
-
-      if (error) {
-        throw error;
-      }
-
-      setResetSuccess("Password reset link sent. Please check your inbox and follow the instructions.");
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Unable to send reset email.");
+      setResetSuccess(result.message || "If an account exists for that address, a reset link has been sent.");
       setResetEmail("");
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Unable to send reset email.";
@@ -312,7 +225,7 @@ export default function LoginPage() {
               <Button
                 type="submit"
                 className="w-full bg-teal-600 text-white hover:bg-teal-500 disabled:cursor-not-allowed disabled:opacity-70"
-                disabled={isSubmitting || isGoogleSubmitting}
+                disabled={isSubmitting}
               >
                 {isSubmitting ? (
                   <span className="flex items-center justify-center gap-2">
@@ -321,26 +234,6 @@ export default function LoginPage() {
                   </span>
                 ) : (
                   "Sign in"
-                )}
-              </Button>
-
-              <Button
-                type="button"
-                variant="outline"
-                className="w-full border-slate-700 bg-slate-950 text-slate-100 hover:bg-slate-800"
-                onClick={handleGoogleSignIn}
-                disabled={isSubmitting || isGoogleSubmitting}
-              >
-                {isGoogleSubmitting ? (
-                  <span className="flex items-center justify-center gap-2">
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                    Redirecting to Google...
-                  </span>
-                ) : (
-                  <span className="flex items-center justify-center gap-2">
-                    <Globe className="h-4 w-4" />
-                    Continue with Google
-                  </span>
                 )}
               </Button>
 

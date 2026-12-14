@@ -10,6 +10,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { Badge } from "@/components/ui/badge";
 import { FileUp, CloudUpload, CheckCircle2, FileText, X, AlertCircle } from "lucide-react";
 import { useStore } from "@/lib/store";
+import { uploadPrescriptionImage } from "@/lib/db";
 
 export default function UploadPrescriptionPage() {
   const { uploadCustomerPrescription, uploadedPrescriptions } = useStore();
@@ -17,6 +18,8 @@ export default function UploadPrescriptionPage() {
   const [file, setFile] = useState<File | null>(null);
   const [form, setForm] = useState({ doctorName: "", targetDrugName: "", patientNotes: "" });
   const [submitted, setSubmitted] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState("");
 
   const handleFile = (e: React.ChangeEvent<HTMLInputElement>) => {
     if (e.target.files?.[0]) setFile(e.target.files[0]);
@@ -27,19 +30,35 @@ export default function UploadPrescriptionPage() {
     if (e.dataTransfer.files?.[0]) setFile(e.dataTransfer.files[0]);
   };
 
-  const handleSubmit = (e: React.FormEvent) => {
+  const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!file) return;
-    uploadCustomerPrescription({
-      fileName: file.name,
-      doctorName: form.doctorName,
-      patientNotes: form.patientNotes,
-      targetDrugName: form.targetDrugName || undefined,
-    });
-    setFile(null);
-    setForm({ doctorName: "", targetDrugName: "", patientNotes: "" });
-    setSubmitted(true);
-    setTimeout(() => setSubmitted(false), 4000);
+    setIsUploading(true);
+    setUploadError("");
+    try {
+      const uploaded = await uploadPrescriptionImage(file, {
+        doctorName: form.doctorName,
+        targetDrugName: form.targetDrugName || undefined,
+        patientNotes: form.patientNotes,
+      });
+      uploadCustomerPrescription({
+        id: uploaded.id,
+        uploadedAt: uploaded.uploadedAt,
+        fileName: file.name,
+        fileUrl: uploaded.fileUrl,
+        doctorName: form.doctorName,
+        patientNotes: form.patientNotes,
+        targetDrugName: form.targetDrugName || undefined,
+      });
+      setFile(null);
+      setForm({ doctorName: "", targetDrugName: "", patientNotes: "" });
+      setSubmitted(true);
+      setTimeout(() => setSubmitted(false), 4000);
+    } catch (error) {
+      setUploadError(error instanceof Error ? error.message : "Unable to upload prescription.");
+    } finally {
+      setIsUploading(false);
+    }
   };
 
   const recent = uploadedPrescriptions.slice(0, 5);
@@ -61,6 +80,7 @@ export default function UploadPrescriptionPage() {
             </div>
           </div>
         )}
+        {uploadError && <p role="alert" className="text-sm text-red-400">{uploadError}</p>}
 
         <Card>
           <CardHeader className="flex-row items-center gap-2">
@@ -119,7 +139,7 @@ export default function UploadPrescriptionPage() {
                 <span>Prescription-only (Rx) medications will only be dispensed after pharmacist verification. You will be notified when approved.</span>
               </div>
 
-              <Button type="submit" disabled={!file} className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-40">
+              <Button type="submit" disabled={!file || isUploading} className="gap-2 bg-emerald-600 hover:bg-emerald-700 text-white font-semibold disabled:opacity-40">
                 <FileUp className="h-4 w-4" />
                 Submit Prescription for Review
               </Button>

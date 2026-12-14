@@ -5,7 +5,6 @@ import { CheckCircle2, KeyRound, Loader2, ShieldAlert, XCircle } from "lucide-re
 import { AppShell } from "@/components/layout/AppShell";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { createClient } from "@/lib/supabase/client";
 import { AdminResetPasswordModal, TargetUser } from "@/components/admin/AdminResetPasswordModal";
 
 type PendingUser = {
@@ -28,19 +27,10 @@ export default function AdminUserApprovalPage() {
     setError(null);
 
     try {
-      const supabase = createClient();
-
-      const { data, error: fetchError } = await supabase
-        .from("staff_profiles")
-        .select("id, name, email, role, joined_at")
-        .eq("is_verified", false)
-        .order("joined_at", { ascending: false });
-
-      if (fetchError) {
-        throw fetchError;
-      }
-
-      setUsers(data ?? []);
+      const response = await fetch("/api/admin/pending-users", { cache: "no-store" });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Unable to load pending users.");
+      setUsers(result.data ?? []);
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Unable to load pending users.";
       setError(message);
@@ -51,17 +41,13 @@ export default function AdminUserApprovalPage() {
 
   async function approveUser(userId: string) {
     try {
-      const supabase = createClient();
-
-      const { error } = await supabase
-        .from("staff_profiles")
-        .update({ is_verified: true, is_active: true, status: "active" })
-        .eq("id", userId);
-
-      if (error) {
-        throw error;
-      }
-
+      const response = await fetch("/api/admin/pending-users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: userId, decision: "approve" }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Could not approve this user.");
       setUsers((prev) => prev.filter((user) => user.id !== userId));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Could not approve this user.";
@@ -71,17 +57,13 @@ export default function AdminUserApprovalPage() {
 
   async function rejectUser(userId: string) {
     try {
-      const supabase = createClient();
-
-      const { error } = await supabase
-        .from("staff_profiles")
-        .update({ is_verified: false, is_active: false, status: "suspended" })
-        .eq("id", userId);
-
-      if (error) {
-        throw error;
-      }
-
+      const response = await fetch("/api/admin/pending-users", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ id: userId, decision: "reject" }),
+      });
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Could not reject this user.");
       setUsers((prev) => prev.filter((user) => user.id !== userId));
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : "Could not reject this user.";
@@ -101,22 +83,8 @@ export default function AdminUserApprovalPage() {
 
   useEffect(() => {
     fetchPendingUsers();
-
-    const supabase = createClient();
-    const channel = supabase
-      .channel("admin-approvals-realtime")
-      .on(
-        "postgres_changes",
-        { event: "*", schema: "public", table: "staff_profiles" },
-        () => {
-          fetchPendingUsers();
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
+    const interval = window.setInterval(fetchPendingUsers, 15000);
+    return () => window.clearInterval(interval);
   }, []);
 
   return (
@@ -207,6 +175,7 @@ export default function AdminUserApprovalPage() {
         isOpen={resetModalOpen}
         onClose={() => setResetModalOpen(false)}
         targetUser={selectedUser}
+        onSuccess={() => { void fetchPendingUsers(); }}
       />
     </AppShell>
   );

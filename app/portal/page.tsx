@@ -599,8 +599,10 @@ interface PrescriptionUploadDialogProps {
   targetDrugName?: string;
   onClose: () => void;
   onSubmit: (data: {
+    id: string;
     fileName: string;
     fileUrl?: string;
+    uploadedAt: string;
     doctorName: string;
     patientNotes: string;
     targetDrugName?: string;
@@ -654,11 +656,18 @@ function PrescriptionUploadDialog({
     setIsUploading(true);
 
     try {
-      const publicUrl = await uploadPrescriptionImage(selectedFile);
+      const uploaded = await uploadPrescriptionImage(selectedFile, {
+        doctorName: finalDoctorName,
+        patientNotes: patientNotes.trim(),
+        targetDrugName,
+        requestedQuantity,
+      });
 
       onSubmit({
+        id: uploaded.id,
         fileName: selectedFile.name,
-        fileUrl: publicUrl,
+        fileUrl: uploaded.fileUrl,
+        uploadedAt: uploaded.uploadedAt,
         doctorName: finalDoctorName,
         patientNotes: patientNotes.trim(),
         targetDrugName,

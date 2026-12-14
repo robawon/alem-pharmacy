@@ -25,12 +25,14 @@ interface AdminResetPasswordModalProps {
   isOpen: boolean;
   onClose: () => void;
   targetUser: TargetUser | null;
+  onSuccess?: () => void;
 }
 
 export function AdminResetPasswordModal({
   isOpen,
   onClose,
   targetUser,
+  onSuccess,
 }: AdminResetPasswordModalProps) {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
@@ -39,6 +41,7 @@ export function AdminResetPasswordModal({
   const [copied, setCopied] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [confirming, setConfirming] = useState(false);
 
   useEffect(() => {
     if (!isOpen) {
@@ -47,6 +50,7 @@ export function AdminResetPasswordModal({
       setError(null);
       setSuccessMsg(null);
       setCopied(false);
+      setConfirming(false);
     }
   }, [isOpen]);
 
@@ -54,9 +58,11 @@ export function AdminResetPasswordModal({
 
   const generateRandomPassword = () => {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789!@#$%";
-    let pass = "Alem#";
-    for (let i = 0; i < 5; i++) {
-      pass += chars.charAt(Math.floor(Math.random() * chars.length));
+    const randomValues = new Uint32Array(20);
+    crypto.getRandomValues(randomValues);
+    let pass = "";
+    for (const value of randomValues) {
+      pass += chars[value % chars.length];
     }
     setNewPassword(pass);
     setConfirmPassword(pass);
@@ -70,10 +76,9 @@ export function AdminResetPasswordModal({
     setTimeout(() => setCopied(false), 2000);
   };
 
-  const handleReset = async (e: React.FormEvent) => {
+  const reviewReset = (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
-    setSuccessMsg(null);
 
     if (!newPassword) {
       setError("Please enter a new password.");
@@ -90,6 +95,12 @@ export function AdminResetPasswordModal({
       return;
     }
 
+    setConfirming(true);
+  };
+
+  const handleReset = async () => {
+    setError(null);
+    setSuccessMsg(null);
     setLoading(true);
 
     try {
@@ -109,6 +120,7 @@ export function AdminResetPasswordModal({
       }
 
       setSuccessMsg(data.message || `Password for ${targetUser.name} has been reset successfully!`);
+      onSuccess?.();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : "An error occurred while resetting the password.";
       setError(msg);
@@ -146,7 +158,7 @@ export function AdminResetPasswordModal({
           </div>
         </div>
 
-        <form onSubmit={handleReset} className="space-y-4">
+        <form onSubmit={reviewReset} className="space-y-4">
           {error && (
             <div className="flex items-center gap-2 rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-300">
               <AlertCircle className="h-4 w-4 shrink-0 text-red-400" />
@@ -160,13 +172,20 @@ export function AdminResetPasswordModal({
                 <Check className="h-4 w-4 shrink-0 text-emerald-400" />
                 <span>{successMsg}</span>
               </div>
+              <div className="flex items-center justify-between gap-3 rounded-md border border-slate-700 bg-slate-950 p-3">
+                <code className="break-all font-mono text-sm text-white">{newPassword}</code>
+                <Button type="button" variant="ghost" size="sm" onClick={copyToClipboard} className="shrink-0">
+                  {copied ? <Check className="h-4 w-4 text-emerald-400" /> : <Copy className="h-4 w-4" />}
+                  <span className="sr-only">Copy temporary password</span>
+                </Button>
+              </div>
               <p className="text-xs text-slate-400">
-                Make sure to provide the new password to the user securely.
+                Share this temporary password with the user securely. They must change it after signing in.
               </p>
             </div>
           )}
 
-          {!successMsg && (
+          {!successMsg && !confirming && (
             <>
               <div className="flex items-center justify-between">
                 <Label htmlFor="admin-new-password">New Password</Label>
@@ -230,16 +249,23 @@ export function AdminResetPasswordModal({
             </>
           )}
 
+          {confirming && !successMsg && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-100">
+              Reset the password for <strong>{targetUser.name}</strong> ({targetUser.email})?
+              The user will be required to change this temporary password after signing in.
+            </div>
+          )}
+
           <DialogFooter className="gap-2 sm:gap-0 pt-2">
             <Button
               type="button"
               variant="outline"
-              onClick={onClose}
+              onClick={() => confirming && !successMsg ? setConfirming(false) : onClose()}
               className="border-slate-700 text-slate-300 hover:bg-slate-800"
             >
-              {successMsg ? "Close" : "Cancel"}
+              {successMsg ? "Close" : confirming ? "Back" : "Cancel"}
             </Button>
-            {!successMsg && (
+            {!successMsg && !confirming && (
               <Button
                 type="submit"
                 disabled={loading}
@@ -254,6 +280,26 @@ export function AdminResetPasswordModal({
                   <>
                     <KeyRound className="h-4 w-4" />
                     Reset Password
+                  </>
+                )}
+              </Button>
+            )}
+            {confirming && !successMsg && (
+              <Button
+                type="button"
+                disabled={loading}
+                onClick={handleReset}
+                className="bg-amber-600 hover:bg-amber-500 text-white font-medium gap-2"
+              >
+                {loading ? (
+                  <>
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                    Resetting...
+                  </>
+                ) : (
+                  <>
+                    <KeyRound className="h-4 w-4" />
+                    Confirm Reset
                   </>
                 )}
               </Button>

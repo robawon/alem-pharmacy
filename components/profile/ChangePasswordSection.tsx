@@ -1,7 +1,6 @@
 "use client";
 
 import { useState } from "react";
-import { createClient } from "@/lib/supabase/client";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -9,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { KeyRound, Lock, Eye, EyeOff, CheckCircle2, AlertCircle, Loader2 } from "lucide-react";
 
 export function ChangePasswordSection() {
+  const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [showPassword, setShowPassword] = useState(false);
@@ -25,6 +25,10 @@ export function ChangePasswordSection() {
       setError("Please enter a new password.");
       return;
     }
+    if (!currentPassword) {
+      setError("Please enter your current password.");
+      return;
+    }
 
     if (newPassword.length < 6) {
       setError("Password must be at least 6 characters long.");
@@ -39,16 +43,16 @@ export function ChangePasswordSection() {
     setLoading(true);
 
     try {
-      const supabase = createClient();
-      const { error: updateError } = await supabase.auth.updateUser({
-        password: newPassword,
+      const response = await fetch("/api/auth/password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ currentPassword, newPassword }),
       });
-
-      if (updateError) {
-        throw updateError;
-      }
+      const result = await response.json();
+      if (!response.ok || !result.success) throw new Error(result.message || "Failed to update password.");
 
       setSuccess(true);
+      setCurrentPassword("");
       setNewPassword("");
       setConfirmPassword("");
       setTimeout(() => setSuccess(false), 5000);
@@ -83,6 +87,21 @@ export function ChangePasswordSection() {
               <span>Your login password has been updated successfully!</span>
             </div>
           )}
+
+          <div className="space-y-2">
+            <Label htmlFor="current-password">Current Password</Label>
+            <div className="relative">
+              <Lock className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-slate-400" />
+              <Input
+                id="current-password"
+                type={showPassword ? "text" : "password"}
+                placeholder="Enter current password"
+                value={currentPassword}
+                onChange={(e) => setCurrentPassword(e.target.value)}
+                className="pl-9 pr-10 bg-slate-950/60 border-slate-700 text-white"
+              />
+            </div>
+          </div>
 
           <div className="space-y-2">
             <Label htmlFor="new-password">New Password</Label>
