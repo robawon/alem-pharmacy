@@ -312,6 +312,6 @@ END;
 $function$;
 
 REVOKE ALL ON FUNCTION public.complete_pharmacy_order(text) FROM PUBLIC;
-GRANT EXECUTE ON FUNCTION public.complete_pharmacy_order(text) TO alem_admin;
+GRANT EXECUTE ON FUNCTION public.complete_pharmacy_order(text) TO CURRENT_USER;
 
 COMMIT;

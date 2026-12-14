@@ -1,8 +1,9 @@
 # Alem Pharmacy PostgreSQL schema
 
 `schema.sql` is a schema-only initialization script based on a read-only
-inspection of the current PostgreSQL 16 database. It defines the active
+inspection of the local PostgreSQL 16 database. It defines the active
 application tables and does not contain application records or credentials.
+The baseline is compatible with PostgreSQL 16 and 17.
 
 ## Initialize a fresh database
 
@@ -25,13 +26,14 @@ should only be applied to a newly created empty database. Do **not** run it
 against the existing Alem Pharmacy database; it will not update or reconcile an
 existing schema.
 
-The script uses PostgreSQL 16's built-in `gen_random_uuid()` and the built-in
+The script uses PostgreSQL's built-in `gen_random_uuid()` and the built-in
 PL/pgSQL language. It includes the compatible `public.complete_pharmacy_order`
 function and the append-only audit-log rules. The function definition contains
 an `INSERT` used only when the function is called to create a sale; applying
 the schema does not execute it or insert records. The function is
 `SECURITY DEFINER`; the script revokes `EXECUTE` from `PUBLIC` and grants it
-only to `alem_admin`.
+to the role applying the schema. Use the same trusted role for the AletCloud
+migration and application connection.
 
 The local baseline does **not** enable row-level security (RLS). The application
 must access PostgreSQL only through the trusted Next.js server, which enforces
@@ -55,6 +57,16 @@ This script defines no Supabase Auth schemas, roles, or functions and excludes
 the legacy `profiles`, `sales_orders`, `medications`, and `inventory_batches`
 tables.
 
-Prisma 7 remains the application's database client. This SQL file is a
-standalone schema baseline; it does not run Prisma commands or change the live
-database.
+Prisma 7 remains the application's database client. For AletCloud, run
+`npm run db:deploy` as the release command before starting the new application
+version. The command refuses to apply the baseline when it finds existing
+application relations without a successfully recorded baseline migration.
+This refusal is intentional: inspect and back up an existing database, compare
+its schema with the baseline, and only then establish migration history.
+
+For a verified existing schema without migration history, use the explicit
+`prisma migrate resolve --applied 20261212_initial_baseline` operation only
+after confirming every object in the baseline already exists with the expected
+definition. Do not use that command as a shortcut for an incomplete or
+uninspected database. Once baseline history is verified, `npm run db:deploy`
+applies subsequent migrations.
