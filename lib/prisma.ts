@@ -56,6 +56,17 @@ function resolveCaCert(): string | undefined {
   return raw;
 }
 
+function stripSslModeForCustomCa(connectionString: string): string {
+  try {
+    const parsed = new URL(connectionString);
+    parsed.searchParams.delete("sslmode");
+    parsed.searchParams.delete("sslrootcert");
+    return parsed.toString();
+  } catch {
+    return connectionString;
+  }
+}
+
 function createPrismaClient(): PrismaClient {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString) {
@@ -63,8 +74,11 @@ function createPrismaClient(): PrismaClient {
   }
   try {
     const ca = resolveCaCert();
+    const effectiveConnectionString = ca
+      ? stripSslModeForCustomCa(connectionString)
+      : connectionString;
     const adapter = new PrismaPg({
-      connectionString,
+      connectionString: effectiveConnectionString,
       connectionTimeoutMillis: 5000,
       ...(ca ? { ssl: { ca, rejectUnauthorized: true } } : {}),
     });

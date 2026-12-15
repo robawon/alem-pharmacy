@@ -69,14 +69,39 @@ if (databaseHost !== expectedDatabaseHost) {
 const caCert = resolveCaCert();
 let tempCaPath;
 const childEnv = { ...process.env };
-if (caCert && !childEnv.PGSSLROOTCERT) {
+let poolConnectionString = process.env.DATABASE_URL;
+
+if (caCert) {
+  try {
+    const parsed = new URL(process.env.DATABASE_URL);
+    parsed.searchParams.delete("sslmode");
+    parsed.searchParams.delete("sslrootcert");
+    poolConnectionString = parsed.toString();
+  } catch {
+    // Keep original connection string if URL parsing fails
+  }
+
   tempCaPath = path.join(os.tmpdir(), `aletcloud-ca-${process.pid}.pem`);
   fs.writeFileSync(tempCaPath, caCert, { mode: 0o600 });
-  childEnv.PGSSLROOTCERT = tempCaPath;
+  if (!childEnv.PGSSLROOTCERT) {
+    childEnv.PGSSLROOTCERT = tempCaPath;
+  }
+  if (!childEnv.NODE_EXTRA_CA_CERTS) {
+    childEnv.NODE_EXTRA_CA_CERTS = tempCaPath;
+  }
+  try {
+    const cliUrl = new URL(process.env.DATABASE_URL);
+    if (!cliUrl.searchParams.has("sslrootcert")) {
+      cliUrl.searchParams.set("sslrootcert", tempCaPath);
+    }
+    childEnv.DATABASE_URL = cliUrl.toString();
+  } catch {
+    // Keep original DATABASE_URL
+  }
 }
 
 const pool = new pg.Pool({
-  connectionString: process.env.DATABASE_URL,
+  connectionString: poolConnectionString,
   connectionTimeoutMillis: 5000,
   ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
 });
@@ -189,7 +214,7 @@ try {
       process.exitCode = 1;
     } else {
       const adminPool = new pg.Pool({
-        connectionString: process.env.DATABASE_URL,
+        connectionString: poolConnectionString,
         connectionTimeoutMillis: 5000,
         ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
       });
