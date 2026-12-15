@@ -1,9 +1,11 @@
 "use client";
 
+import Link from "next/link";
 import { AppShell } from "@/components/layout/AppShell";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Settings, ShieldCheck, Database, Server } from "lucide-react";
+import { Settings, ShieldCheck, Database, Server, ArrowRight } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
 
 export default function AdminSettingsPage() {
   return (
@@ -54,6 +56,24 @@ export default function AdminSettingsPage() {
                 <span className="text-muted">Pharmacy Branch</span>
                 <span className="font-medium text-foreground">Alem Pharmacy Main</span>
               </div>
+            </CardContent>
+          </Card>
+
+          <Card className="md:col-span-2">
+            <CardHeader className="flex-row items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Database className="h-5 w-5 text-teal-400" />
+                <CardTitle className="text-foreground">Database Backups &amp; Recovery</CardTitle>
+              </div>
+              <Button asChild size="sm" className="gap-2">
+                <Link href="/admin/backups">
+                  Manage Backups
+                  <ArrowRight className="h-4 w-4" />
+                </Link>
+              </Button>
+            </CardHeader>
+            <CardContent className="text-sm text-muted">
+              Create database snapshots, store backup files directly on the site, upload backup archives, download copies, or restore records.
             </CardContent>
           </Card>
         </div>

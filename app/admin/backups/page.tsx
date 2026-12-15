@@ -1,0 +1,624 @@
+"use client";
+
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Label } from "@/components/ui/label";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from "@/components/ui/table";
+import {
+  CheckCircle2,
+  Database,
+  Download,
+  HardDrive,
+  Loader2,
+  RefreshCw,
+  RotateCcw,
+  ShieldAlert,
+  Trash2,
+  Upload,
+} from "lucide-react";
+
+type BackupSummary = {
+  filename: string;
+  createdAt: string;
+  createdBy: {
+    id: string;
+    email: string;
+    name: string;
+  };
+  notes?: string;
+  source: "generated" | "uploaded";
+  sizeBytes: number;
+  checksum: string;
+  totalRecords: number;
+  counts: Record<string, number>;
+};
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatDate(iso: string): string {
+  const date = new Date(iso);
+  if (Number.isNaN(date.getTime())) return iso;
+  return date.toLocaleString();
+}
+
+async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
+  const text = await response.text();
+  try {
+    return text ? JSON.parse(text) : {};
+  } catch {
+    return {
+      success: false,
+      message: `Server returned HTTP ${response.status}.`,
+    };
+  }
+}
+
+export default function AdminBackupsPage() {
+  const [backups, setBackups] = useState<BackupSummary[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [creating, setCreating] = useState(false);
+  const [uploading, setUploading] = useState(false);
+  const [busyFilename, setBusyFilename] = useState<string | null>(null);
+  const [notes, setNotes] = useState("");
+  const [uploadNotes, setUploadNotes] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
+  const [restoreTarget, setRestoreTarget] = useState<BackupSummary | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<BackupSummary | null>(null);
+
+  const loadBackups = useCallback(async () => {
+    setLoading(true);
+    try {
+      const response = await fetch("/api/admin/backups", { cache: "no-store" });
+      const result = await parseJsonSafe(response);
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || "Unable to load saved backups.");
+      }
+      setBackups(Array.isArray(result.data) ? result.data : []);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Unable to load saved backups.",
+      );
+    } finally {
+      setLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    loadBackups();
+  }, [loadBackups]);
+
+  async function handleCreateBackup(downloadImmediately: boolean) {
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setCreating(true);
+    try {
+      const response = await fetch("/api/admin/backups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ notes: notes.trim() || undefined }),
+      });
+      const result = await parseJsonSafe(response);
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.message || "Unable to create backup.");
+      }
+
+      const created: BackupSummary = result.data;
+      setNotes("");
+      setStatusMessage(
+        `Created backup "${created.filename}" (${created.totalRecords} records) and saved it to the site.`,
+      );
+      await loadBackups();
+
+      if (downloadImmediately) {
+        const link = document.createElement("a");
+        link.href = `/api/admin/backups/${encodeURIComponent(created.filename)}`;
+        link.download = created.filename;
+        document.body.appendChild(link);
+        link.click();
+        link.remove();
+      }
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Unable to create backup.",
+      );
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function handleUploadBackup(event: React.FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setErrorMessage(null);
+    setStatusMessage(null);
+
+    if (!selectedFile) {
+      setErrorMessage("Choose a .json backup file to add to the site.");
+      return;
+    }
+
+    setUploading(true);
+    try {
+      const form = new FormData();
+      form.set("file", selectedFile);
+      if (uploadNotes.trim()) {
+        form.set("notes", uploadNotes.trim());
+      }
+
+      const response = await fetch("/api/admin/backups", {
+        method: "POST",
+        body: form,
+      });
+      const result = await parseJsonSafe(response);
+      if (!response.ok || !result.success || !result.data) {
+        throw new Error(result.message || "Unable to upload backup file.");
+      }
+
+      setSelectedFile(null);
+      setUploadNotes("");
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+      setStatusMessage(
+        result.message || `Added backup "${result.data.filename}" to site.`,
+      );
+      await loadBackups();
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Unable to upload backup file.",
+      );
+    } finally {
+      setUploading(false);
+    }
+  }
+
+  async function confirmRestore() {
+    if (!restoreTarget) return;
+    const target = restoreTarget;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setBusyFilename(target.filename);
+
+    try {
+      const response = await fetch("/api/admin/backups/restore", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ filename: target.filename }),
+      });
+      const result = await parseJsonSafe(response);
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || "Unable to restore backup.");
+      }
+
+      setStatusMessage(
+        result.message || `Database restored from "${target.filename}".`,
+      );
+      setRestoreTarget(null);
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Unable to restore backup.",
+      );
+    } finally {
+      setBusyFilename(null);
+    }
+  }
+
+  async function confirmDelete() {
+    if (!deleteTarget) return;
+    const target = deleteTarget;
+    setErrorMessage(null);
+    setStatusMessage(null);
+    setBusyFilename(target.filename);
+
+    try {
+      const response = await fetch(
+        `/api/admin/backups/${encodeURIComponent(target.filename)}`,
+        { method: "DELETE" },
+      );
+      const result = await parseJsonSafe(response);
+      if (!response.ok || !result.success) {
+        throw new Error(result.message || "Unable to delete backup.");
+      }
+
+      setStatusMessage(result.message || `Deleted backup "${target.filename}".`);
+      setDeleteTarget(null);
+      await loadBackups();
+    } catch (error) {
+      setErrorMessage(
+        error instanceof Error ? error.message : "Unable to delete backup.",
+      );
+    } finally {
+      setBusyFilename(null);
+    }
+  }
+
+  const totalStoredSize = backups.reduce((sum, item) => sum + item.sizeBytes, 0);
+
+  return (
+    <AppShell requiredRole="admin">
+      <div className="flex flex-col gap-6">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="text-2xl font-bold text-foreground">
+              Database Backups
+            </h1>
+            <p className="text-sm text-muted">
+              Create database snapshots, store backup files directly on the site,
+              upload backup archives, download copies, or restore records.
+            </p>
+          </div>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={loadBackups}
+            disabled={loading}
+            className="gap-2 self-start sm:self-auto"
+          >
+            <RefreshCw className={`h-4 w-4 ${loading ? "animate-spin" : ""}`} />
+            Refresh List
+          </Button>
+        </div>
+
+        {statusMessage && (
+          <div className="flex items-start gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{statusMessage}</span>
+          </div>
+        )}
+
+        {errorMessage && (
+          <div className="flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-4 py-3 text-sm text-rose-300">
+            <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0" />
+            <span>{errorMessage}</span>
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <Card>
+            <CardHeader className="flex-row items-center gap-2">
+              <Database className="h-5 w-5 text-teal-400" />
+              <CardTitle className="text-foreground">
+                Create New Site Backup
+              </CardTitle>
+            </CardHeader>
+            <CardContent className="space-y-4">
+              <p className="text-xs text-muted">
+                Exports catalog items, inventory batches, prescriptions,
+                orders, completed sales, staff profiles, and audit logs into a
+                checksum-verified JSON file saved on the site (login passwords
+                and reset tokens are excluded).
+              </p>
+              <div className="space-y-2">
+                <Label htmlFor="backup-notes">Backup Note (optional)</Label>
+                <Input
+                  id="backup-notes"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="e.g. Pre-inventory stocktake snapshot"
+                  maxLength={200}
+                />
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  onClick={() => handleCreateBackup(false)}
+                  disabled={creating}
+                  className="gap-2"
+                >
+                  {creating ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <HardDrive className="h-4 w-4" />
+                  )}
+                  Save Backup to Site
+                </Button>
+                <Button
+                  variant="outline"
+                  onClick={() => handleCreateBackup(true)}
+                  disabled={creating}
+                  className="gap-2"
+                >
+                  <Download className="h-4 w-4" />
+                  Save &amp; Download
+                </Button>
+              </div>
+            </CardContent>
+          </Card>
+
+          <Card>
+            <CardHeader className="flex-row items-center gap-2">
+              <Upload className="h-5 w-5 text-sky-400" />
+              <CardTitle className="text-foreground">
+                Add Backup File to Site
+              </CardTitle>
+            </CardHeader>
+            <CardContent>
+              <form onSubmit={handleUploadBackup} className="space-y-4">
+                <p className="text-xs text-muted">
+                  Upload an Alem Pharmacy <code>.json</code> backup file from
+                  your computer to store it in the site&apos;s backup library for
+                  download or restoration.
+                </p>
+                <div className="space-y-2">
+                  <Label htmlFor="backup-file">Backup File (.json)</Label>
+                  <Input
+                    ref={fileInputRef}
+                    id="backup-file"
+                    type="file"
+                    accept=".json,application/json"
+                    onChange={(e) =>
+                      setSelectedFile(e.target.files?.[0] ?? null)
+                    }
+                    className="cursor-pointer file:mr-3 file:rounded file:border-0 file:bg-slate-800 file:px-3 file:py-1 file:text-xs file:font-medium file:text-slate-200"
+                  />
+                </div>
+                <div className="space-y-2">
+                  <Label htmlFor="upload-notes">Upload Note (optional)</Label>
+                  <Input
+                    id="upload-notes"
+                    value={uploadNotes}
+                    onChange={(e) => setUploadNotes(e.target.value)}
+                    placeholder="e.g. Imported from previous server"
+                    maxLength={200}
+                  />
+                </div>
+                <Button
+                  type="submit"
+                  variant="secondary"
+                  disabled={uploading || !selectedFile}
+                  className="gap-2"
+                >
+                  {uploading ? (
+                    <Loader2 className="h-4 w-4 animate-spin" />
+                  ) : (
+                    <Upload className="h-4 w-4" />
+                  )}
+                  Upload &amp; Add to Site
+                </Button>
+              </form>
+            </CardContent>
+          </Card>
+        </div>
+
+        <Card>
+          <CardHeader className="flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-center gap-2">
+              <HardDrive className="h-5 w-5 text-teal-400" />
+              <CardTitle className="text-foreground">
+                Saved Backup Files on Site ({backups.length})
+              </CardTitle>
+            </div>
+            <span className="text-xs text-muted">
+              Total stored: {formatBytes(totalStoredSize)}
+            </span>
+          </CardHeader>
+          <CardContent>
+            {loading ? (
+              <div className="flex items-center justify-center py-10 text-sm text-muted">
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                Loading saved backup files...
+              </div>
+            ) : backups.length === 0 ? (
+              <div className="rounded-lg border border-dashed border-border p-8 text-center text-sm text-muted">
+                No backup files stored on the site yet. Create a backup or
+                upload an existing backup file above.
+              </div>
+            ) : (
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>Backup File</TableHead>
+                    <TableHead>Source</TableHead>
+                    <TableHead>Created</TableHead>
+                    <TableHead>Records</TableHead>
+                    <TableHead>Size</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {backups.map((backup) => (
+                    <TableRow key={backup.filename}>
+                      <TableCell>
+                        <div className="flex flex-col">
+                          <span className="font-mono text-xs font-medium text-foreground">
+                            {backup.filename}
+                          </span>
+                          {backup.notes && (
+                            <span className="text-xs text-muted">
+                              {backup.notes}
+                            </span>
+                          )}
+                          <span className="font-mono text-[11px] text-muted">
+                            SHA-256: {backup.checksum.slice(0, 12)}...
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={
+                            backup.source === "uploaded" ? "primary" : "success"
+                          }
+                        >
+                          {backup.source === "uploaded"
+                            ? "Uploaded"
+                            : "Generated"}
+                        </Badge>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col text-xs">
+                          <span className="text-foreground">
+                            {formatDate(backup.createdAt)}
+                          </span>
+                          <span className="text-muted">
+                            by {backup.createdBy.email}
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <div className="flex flex-col text-xs">
+                          <span className="font-medium text-foreground">
+                            {backup.totalRecords} total
+                          </span>
+                          <span className="text-muted">
+                            {backup.counts.catalog_items ?? 0} catalog,{" "}
+                            {backup.counts.inventory ?? 0} stock,{" "}
+                            {backup.counts.completed_sales ?? 0} sales
+                          </span>
+                        </div>
+                      </TableCell>
+                      <TableCell className="text-xs text-muted">
+                        {formatBytes(backup.sizeBytes)}
+                      </TableCell>
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-2">
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            asChild
+                            className="gap-1.5"
+                          >
+                            <a
+                              href={`/api/admin/backups/${encodeURIComponent(backup.filename)}`}
+                              download={backup.filename}
+                            >
+                              <Download className="h-3.5 w-3.5" />
+                              Download
+                            </a>
+                          </Button>
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            onClick={() => setRestoreTarget(backup)}
+                            disabled={busyFilename === backup.filename}
+                            className="gap-1.5"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            Restore
+                          </Button>
+                          <Button
+                            variant="outline"
+                            size="sm"
+                            onClick={() => setDeleteTarget(backup)}
+                            disabled={busyFilename === backup.filename}
+                            className="gap-1.5 border-rose-500/30 text-rose-300 hover:bg-rose-500/15"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            )}
+          </CardContent>
+        </Card>
+      </div>
+
+      <Dialog
+        open={Boolean(restoreTarget)}
+        onOpenChange={(open) => {
+          if (!open) setRestoreTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Restore Database from Backup?</DialogTitle>
+            <DialogDescription>
+              This will restore and update pharmacy catalog, inventory,
+              prescriptions, orders, and sales records from{" "}
+              <span className="font-mono text-foreground">
+                {restoreTarget?.filename}
+              </span>{" "}
+              ({restoreTarget?.totalRecords ?? 0} records). Existing login
+              passwords and audit history will be preserved.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setRestoreTarget(null)}
+              disabled={Boolean(busyFilename)}
+            >
+              Cancel
+            </Button>
+            <Button
+              onClick={confirmRestore}
+              disabled={Boolean(busyFilename)}
+              className="gap-2"
+            >
+              {busyFilename && <Loader2 className="h-4 w-4 animate-spin" />}
+              Confirm Restore
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+
+      <Dialog
+        open={Boolean(deleteTarget)}
+        onOpenChange={(open) => {
+          if (!open) setDeleteTarget(null);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Delete Saved Backup File?</DialogTitle>
+            <DialogDescription>
+              Remove{" "}
+              <span className="font-mono text-foreground">
+                {deleteTarget?.filename}
+              </span>{" "}
+              from the site&apos;s backup storage. This does not affect your
+              live database records.
+            </DialogDescription>
+          </DialogHeader>
+          <DialogFooter>
+            <Button
+              variant="outline"
+              onClick={() => setDeleteTarget(null)}
+              disabled={Boolean(busyFilename)}
+            >
+              Cancel
+            </Button>
+            <Button
+              variant="destructive"
+              onClick={confirmDelete}
+              disabled={Boolean(busyFilename)}
+              className="gap-2"
+            >
+              {busyFilename && <Loader2 className="h-4 w-4 animate-spin" />}
+              Delete Backup
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </AppShell>
+  );
+}

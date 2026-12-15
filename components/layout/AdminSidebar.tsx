@@ -15,6 +15,7 @@ import {
   X,
   UserCheck,
   UserCircle,
+  Database,
 } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { Badge } from "@/components/ui/badge";
@@ -29,6 +30,7 @@ const ADMIN_NAV_ITEMS = [
   { href: "/admin/staff", label: "Staff & User Management", icon: Users },
   { href: "/admin/logs", label: "Global Audit Logs", icon: ShieldAlert },
   { href: "/admin/finance", label: "Financial Reports", icon: BarChart3 },
+  { href: "/admin/backups", label: "Database Backups", icon: Database },
   { href: "/admin/settings", label: "System Settings", icon: Settings },
 ];
 
