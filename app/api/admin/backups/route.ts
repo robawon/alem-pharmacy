@@ -59,7 +59,7 @@ export async function POST(request: Request) {
       const notes = form.get("notes");
       if (!(file instanceof File)) {
         return NextResponse.json(
-          { success: false, message: "Please select a backup .json file." },
+          { success: false, message: "Please select a .sql or .json backup file." },
           { status: 400 },
         );
       }
@@ -87,6 +87,7 @@ export async function POST(request: Request) {
 
     const body = await request.json().catch(() => ({}));
     const notes = typeof body?.notes === "string" ? body.notes : undefined;
+    const format = body?.format === "json" ? "json" : "sql";
 
     const backup = await createAndSaveBackup(
       {
@@ -96,6 +97,7 @@ export async function POST(request: Request) {
         role: session.role,
       },
       notes,
+      format,
     );
 
     return NextResponse.json(

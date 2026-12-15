@@ -38,6 +38,7 @@ import {
 
 type BackupSummary = {
   filename: string;
+  fileFormat: "sql" | "json";
   createdAt: string;
   createdBy: {
     id: string;
@@ -83,6 +84,7 @@ export default function AdminBackupsPage() {
   const [uploading, setUploading] = useState(false);
   const [busyFilename, setBusyFilename] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
+  const [backupFormat, setBackupFormat] = useState<"sql" | "json">("sql");
   const [uploadNotes, setUploadNotes] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -123,7 +125,10 @@ export default function AdminBackupsPage() {
       const response = await fetch("/api/admin/backups", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ notes: notes.trim() || undefined }),
+        body: JSON.stringify({
+          notes: notes.trim() || undefined,
+          format: backupFormat,
+        }),
       });
       const result = await parseJsonSafe(response);
       if (!response.ok || !result.success || !result.data) {
@@ -160,7 +165,7 @@ export default function AdminBackupsPage() {
     setStatusMessage(null);
 
     if (!selectedFile) {
-      setErrorMessage("Choose a .json backup file to add to the site.");
+      setErrorMessage("Choose a .sql or .json backup file to add to the site.");
       return;
     }
 
@@ -312,9 +317,30 @@ export default function AdminBackupsPage() {
               <p className="text-xs text-muted">
                 Exports catalog items, inventory batches, prescriptions,
                 orders, completed sales, staff profiles, and audit logs into a
-                checksum-verified JSON file saved on the site (login passwords
-                and reset tokens are excluded).
+                PostgreSQL <code>.sql</code> (or <code>.json</code>) backup file
+                saved on the site (login passwords and reset tokens are excluded).
               </p>
+              <div className="space-y-2">
+                <Label htmlFor="backup-format">Backup Format</Label>
+                <div className="flex gap-2" id="backup-format">
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={backupFormat === "sql" ? "default" : "outline"}
+                    onClick={() => setBackupFormat("sql")}
+                  >
+                    SQL (.sql)
+                  </Button>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant={backupFormat === "json" ? "default" : "outline"}
+                    onClick={() => setBackupFormat("json")}
+                  >
+                    JSON (.json)
+                  </Button>
+                </div>
+              </div>
               <div className="space-y-2">
                 <Label htmlFor="backup-notes">Backup Note (optional)</Label>
                 <Input
@@ -361,17 +387,18 @@ export default function AdminBackupsPage() {
             <CardContent>
               <form onSubmit={handleUploadBackup} className="space-y-4">
                 <p className="text-xs text-muted">
-                  Upload an Alem Pharmacy <code>.json</code> backup file from
-                  your computer to store it in the site&apos;s backup library for
-                  download or restoration.
+                  Upload a PostgreSQL <code>.sql</code> backup file (including{" "}
+                  <code>pg_dump</code> exports) or an Alem Pharmacy{" "}
+                  <code>.json</code> backup file from your computer to store it
+                  on the site for download or restoration.
                 </p>
                 <div className="space-y-2">
-                  <Label htmlFor="backup-file">Backup File (.json)</Label>
+                  <Label htmlFor="backup-file">Backup File (.sql or .json)</Label>
                   <Input
                     ref={fileInputRef}
                     id="backup-file"
                     type="file"
-                    accept=".json,application/json"
+                    accept=".sql,.json,application/sql,text/sql,text/plain,application/json"
                     onChange={(e) =>
                       setSelectedFile(e.target.files?.[0] ?? null)
                     }
@@ -460,15 +487,20 @@ export default function AdminBackupsPage() {
                         </div>
                       </TableCell>
                       <TableCell>
-                        <Badge
-                          variant={
-                            backup.source === "uploaded" ? "primary" : "success"
-                          }
-                        >
-                          {backup.source === "uploaded"
-                            ? "Uploaded"
-                            : "Generated"}
-                        </Badge>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge variant="default">
+                            {(backup.fileFormat ?? "sql").toUpperCase()}
+                          </Badge>
+                          <Badge
+                            variant={
+                              backup.source === "uploaded" ? "primary" : "success"
+                            }
+                          >
+                            {backup.source === "uploaded"
+                              ? "Uploaded"
+                              : "Generated"}
+                          </Badge>
+                        </div>
                       </TableCell>
                       <TableCell>
                         <div className="flex flex-col text-xs">

@@ -28,12 +28,12 @@ export async function GET(
 
   try {
     const filename = assertValidBackupFilename(context.params.filename);
-    const { content } = await readBackupFile(filename);
+    const { content, contentType } = await readBackupFile(filename);
 
     return new NextResponse(content, {
       status: 200,
       headers: {
-        "Content-Type": "application/json; charset=utf-8",
+        "Content-Type": contentType,
         "Content-Disposition": `attachment; filename="${filename}"`,
         "Cache-Control": "no-store",
       },
