@@ -106,78 +106,143 @@ if (caCert) {
   }
 }
 
-const pool = new pg.Pool({
-  connectionString: poolConnectionString,
-  connectionTimeoutMillis: 5000,
-  ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
-});
+function createPool() {
+  return new pg.Pool({
+    connectionString: poolConnectionString,
+    max: 1,
+    idleTimeoutMillis: 5000,
+    connectionTimeoutMillis: 10000,
+    allowExitOnIdle: true,
+    ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
+  });
+}
+
+function isTooManyConnectionsError(error) {
+  if (!error || typeof error !== "object") return false;
+  const code = "code" in error ? String(error.code) : "";
+  const message = error instanceof Error ? error.message : String(error);
+  return (
+    code === "53300" ||
+    /remaining connection slots are reserved|too many (clients|database connections)/i.test(
+      message,
+    )
+  );
+}
+
+async function runWithRetry(fn, label, maxAttempts = 4) {
+  let lastError;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      return await fn();
+    } catch (error) {
+      lastError = error;
+      if (attempt < maxAttempts && isTooManyConnectionsError(error)) {
+        console.warn(
+          `${label}: database connection slots busy (attempt ${attempt}/${maxAttempts}); retrying in 2s...`,
+        );
+        await new Promise((resolve) => setTimeout(resolve, 2000));
+        continue;
+      }
+      throw error;
+    }
+  }
+  throw lastError;
+}
+
+function getLocalMigrationNames() {
+  const migrationsDir = path.resolve(process.cwd(), "prisma", "migrations");
+  if (!fs.existsSync(migrationsDir)) return [];
+  return fs
+    .readdirSync(migrationsDir, { withFileTypes: true })
+    .filter(
+      (entry) =>
+        entry.isDirectory() &&
+        fs.existsSync(path.join(migrationsDir, entry.name, "migration.sql")),
+    )
+    .map((entry) => entry.name)
+    .sort();
+}
+
+let activePool = createPool();
+let hasPendingMigrations = true;
 
 try {
-  const version = await pool.query(
-    "SELECT current_setting('server_version_num')::int >= 160000 AS supported",
-  );
-  if (!version.rows[0].supported) {
-    console.error(
-      "Migration deployment stopped: PostgreSQL 16 or newer is required; no migration was run.",
+  await runWithRetry(async () => {
+    const version = await activePool.query(
+      "SELECT current_setting('server_version_num')::int >= 160000 AS supported",
     );
-    process.exitCode = 1;
-  }
+    if (!version.rows[0].supported) {
+      console.error(
+        "Migration deployment stopped: PostgreSQL 16 or newer is required; no migration was run.",
+      );
+      process.exitCode = 1;
+      return;
+    }
 
-  const history = await pool.query(
-    `SELECT EXISTS (
-       SELECT 1
-       FROM pg_catalog.pg_class c
-       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname = 'public'
-         AND c.relname = '_prisma_migrations'
-         AND c.relkind IN ('r', 'p')
-     ) AS migration_table_exists`,
-  );
-
-  let baselineApplied = false;
-  let migrationHistoryExists = false;
-  if (history.rows[0].migration_table_exists) {
-    const baseline = await pool.query(
+    const history = await activePool.query(
       `SELECT EXISTS (
-         SELECT 1 FROM public._prisma_migrations
-         WHERE migration_name = $1
-           AND finished_at IS NOT NULL
-           AND rolled_back_at IS NULL
-       ) AS applied`,
-      [baselineName],
+         SELECT 1
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname = 'public'
+           AND c.relname = '_prisma_migrations'
+           AND c.relkind IN ('r', 'p')
+       ) AS migration_table_exists`,
     );
-    baselineApplied = baseline.rows[0].applied;
-    const migrations = await pool.query(
-      "SELECT EXISTS (SELECT 1 FROM public._prisma_migrations) AS exists",
-    );
-    migrationHistoryExists = migrations.rows[0].exists;
-  }
 
-  if (process.exitCode !== 1 && !baselineApplied) {
-    if (migrationHistoryExists) {
-      console.error(
-        "Migration deployment stopped: migration history exists without a recorded baseline. Verify the database schema and migration history before proceeding; no migration was run.",
+    const migrationTableExists = Boolean(history.rows[0].migration_table_exists);
+    let baselineApplied = false;
+    let migrationHistoryExists = false;
+    const appliedMigrationNames = new Set();
+
+    if (migrationTableExists) {
+      const appliedRows = await activePool.query(
+        `SELECT migration_name
+         FROM public._prisma_migrations
+         WHERE finished_at IS NOT NULL
+           AND rolled_back_at IS NULL`,
       );
-      process.exitCode = 1;
+      for (const row of appliedRows.rows) {
+        appliedMigrationNames.add(row.migration_name);
+      }
+      baselineApplied = appliedMigrationNames.has(baselineName);
+      const migrations = await activePool.query(
+        "SELECT EXISTS (SELECT 1 FROM public._prisma_migrations) AS exists",
+      );
+      migrationHistoryExists = migrations.rows[0].exists;
     }
 
-    const relations = await pool.query(
-      `SELECT count(*)::int AS count
-       FROM pg_catalog.pg_class c
-       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-       WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
-         AND n.nspname NOT LIKE 'pg_toast%'
-         AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
-         AND NOT (n.nspname = 'public' AND c.relname = '_prisma_migrations')`,
-    );
+    if (process.exitCode !== 1 && !baselineApplied) {
+      if (migrationHistoryExists) {
+        console.error(
+          "Migration deployment stopped: migration history exists without a recorded baseline. Verify the database schema and migration history before proceeding; no migration was run.",
+        );
+        process.exitCode = 1;
+      }
 
-    if (process.exitCode !== 1 && relations.rows[0].count > 0) {
-      console.error(
-        "Migration deployment stopped: application relations exist but the baseline is not recorded. Verify the database schema and migration history before proceeding; no migration was run.",
+      const relations = await activePool.query(
+        `SELECT count(*)::int AS count
+         FROM pg_catalog.pg_class c
+         JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
+         WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')
+           AND n.nspname NOT LIKE 'pg_toast%'
+           AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
+           AND NOT (n.nspname = 'public' AND c.relname = '_prisma_migrations')`,
       );
-      process.exitCode = 1;
+
+      if (process.exitCode !== 1 && relations.rows[0].count > 0) {
+        console.error(
+          "Migration deployment stopped: application relations exist but the baseline is not recorded. Verify the database schema and migration history before proceeding; no migration was run.",
+        );
+        process.exitCode = 1;
+      }
     }
-  }
+
+    const localMigrations = getLocalMigrationNames();
+    hasPendingMigrations =
+      !migrationTableExists ||
+      localMigrations.some((name) => !appliedMigrationNames.has(name));
+  }, "Database preflight");
 } catch (error) {
   const code =
     typeof error === "object" && error !== null && "code" in error
@@ -188,31 +253,38 @@ try {
     `Database preflight failed (${code}: ${detail}); no migration was run. Check database connectivity, TLS CA certificate, and catalog permissions without sharing the connection string.`,
   );
   process.exitCode = 1;
-} finally {
-  await pool.end();
 }
 
 try {
   if (process.exitCode !== 1) {
-    console.log("Database preflight passed; running prisma migrate deploy...");
-    const result = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
-      stdio: "inherit",
-      env: childEnv,
-    });
+    if (hasPendingMigrations) {
+      await activePool.end();
+      activePool = null;
 
-    if (result.error) {
-      console.error("Could not start Prisma migration deployment.");
-      process.exitCode = 1;
-    } else if (result.status !== 0) {
-      process.exitCode = result.status ?? 1;
+      console.log("Database preflight passed; running prisma migrate deploy...");
+      const result = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
+        stdio: "inherit",
+        env: childEnv,
+      });
+
+      if (result.error) {
+        console.error("Could not start Prisma migration deployment.");
+        process.exitCode = 1;
+      } else if (result.status !== 0) {
+        process.exitCode = result.status ?? 1;
+      } else {
+        console.log("Prisma migrate deploy finished.");
+      }
     } else {
-      console.log("Prisma migrate deploy finished.");
+      console.log(
+        "Database preflight passed; all migrations already applied.",
+      );
     }
   }
 
   const rawAdminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
   const rawAdminPassword = process.env.ADMIN_PASSWORD;
-  if (rawAdminEmail && rawAdminPassword) {
+  if (process.exitCode !== 1 && rawAdminEmail && rawAdminPassword) {
     if (
       rawAdminPassword.length < 6 ||
       Buffer.byteLength(rawAdminPassword, "utf8") > 72
@@ -222,52 +294,60 @@ try {
       );
       process.exitCode = 1;
     } else {
-      const adminPool = new pg.Pool({
-        connectionString: poolConnectionString,
-        connectionTimeoutMillis: 5000,
-        ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
-      });
-      let client;
+      if (!activePool) {
+        activePool = createPool();
+      }
       try {
-        client = await adminPool.connect();
-        const tables = await client.query(
-          `SELECT
-             to_regclass('public.staff_profiles') IS NOT NULL AS has_staff,
-             to_regclass('public.user_credentials') IS NOT NULL AS has_creds`,
-        );
-        if (tables.rows[0]?.has_staff && tables.rows[0]?.has_creds) {
-          const passwordHash = await bcrypt.hash(rawAdminPassword, 12);
-          const adminName =
-            process.env.ADMIN_NAME?.trim() || "System Administrator";
-
-          await client.query("BEGIN");
-          let staffId;
-          const byEmail = await client.query(
-            `SELECT id FROM public.staff_profiles WHERE LOWER(email) = $1 LIMIT 1`,
-            [rawAdminEmail],
-          );
-
-          if (byEmail.rows[0]?.id) {
-            staffId = byEmail.rows[0].id;
-            await client.query(
-              `UPDATE public.staff_profiles
-               SET email = $2,
-                   role = 'admin',
-                   status = 'active',
-                   is_verified = TRUE,
-                   is_active = TRUE
-               WHERE id = $1`,
-              [staffId, rawAdminEmail],
+        await runWithRetry(async () => {
+          let client;
+          try {
+            client = await activePool.connect();
+            const tables = await client.query(
+              `SELECT
+                 to_regclass('public.staff_profiles') IS NOT NULL AS has_staff,
+                 to_regclass('public.user_credentials') IS NOT NULL AS has_creds`,
             );
-          } else {
-            const existingAdmin = await client.query(
-              `SELECT id FROM public.staff_profiles WHERE role = 'admin' ORDER BY joined_at ASC LIMIT 1`,
+            if (!tables.rows[0]?.has_staff || !tables.rows[0]?.has_creds) {
+              return;
+            }
+
+            const existingCheck = await client.query(
+              `SELECT sp.id, sp.role, sp.status, sp.is_active, sp.is_verified,
+                      uc.password_hash, uc.password_change_required
+               FROM public.staff_profiles sp
+               LEFT JOIN public.user_credentials uc ON uc.staff_id = sp.id
+               WHERE LOWER(sp.email) = $1
+               LIMIT 1`,
+              [rawAdminEmail],
             );
-            if (existingAdmin.rows[0]?.id) {
-              staffId = existingAdmin.rows[0].id;
+            const existing = existingCheck.rows[0];
+            if (
+              existing &&
+              existing.role === "admin" &&
+              existing.status === "active" &&
+              existing.is_active === true &&
+              existing.is_verified === true &&
+              existing.password_change_required === false &&
+              typeof existing.password_hash === "string" &&
+              (await bcrypt.compare(rawAdminPassword, existing.password_hash))
+            ) {
+              console.log(`Admin account already synchronized for ${rawAdminEmail}.`);
+              return;
+            }
+
+            const passwordHash = await bcrypt.hash(rawAdminPassword, 12);
+            const adminName =
+              process.env.ADMIN_NAME?.trim() || "System Administrator";
+
+            await client.query("BEGIN");
+            let staffId;
+
+            if (existing?.id) {
+              staffId = existing.id;
               await client.query(
                 `UPDATE public.staff_profiles
                  SET email = $2,
+                     role = 'admin',
                      status = 'active',
                      is_verified = TRUE,
                      is_active = TRUE
@@ -275,49 +355,69 @@ try {
                 [staffId, rawAdminEmail],
               );
             } else {
-              staffId = randomUUID();
-              await client.query(
-                `INSERT INTO public.staff_profiles (id, name, email, role, status, is_verified, is_active)
-                 VALUES ($1, $2, $3, 'admin', 'active', TRUE, TRUE)`,
-                [staffId, adminName, rawAdminEmail],
+              const existingAdmin = await client.query(
+                `SELECT id FROM public.staff_profiles WHERE role = 'admin' ORDER BY joined_at ASC LIMIT 1`,
               );
+              if (existingAdmin.rows[0]?.id) {
+                staffId = existingAdmin.rows[0].id;
+                await client.query(
+                  `UPDATE public.staff_profiles
+                   SET email = $2,
+                       status = 'active',
+                       is_verified = TRUE,
+                       is_active = TRUE
+                   WHERE id = $1`,
+                  [staffId, rawAdminEmail],
+                );
+              } else {
+                staffId = randomUUID();
+                await client.query(
+                  `INSERT INTO public.staff_profiles (id, name, email, role, status, is_verified, is_active)
+                   VALUES ($1, $2, $3, 'admin', 'active', TRUE, TRUE)`,
+                  [staffId, adminName, rawAdminEmail],
+                );
+              }
+            }
+
+            await client.query(
+              `INSERT INTO public.user_credentials (staff_id, password_hash, password_change_required)
+               VALUES ($1, $2, FALSE)
+               ON CONFLICT (staff_id) DO UPDATE SET
+                 password_hash = EXCLUDED.password_hash,
+                 password_change_required = FALSE,
+                 updated_at = NOW()`,
+              [staffId, passwordHash],
+            );
+            await client.query("COMMIT");
+            console.log(`Admin account synchronized for ${rawAdminEmail}.`);
+          } catch (err) {
+            if (client) {
+              try {
+                await client.query("ROLLBACK");
+              } catch {
+                // Ignore rollback error
+              }
+            }
+            throw err;
+          } finally {
+            if (client) {
+              client.release();
             }
           }
-
-          await client.query(
-            `INSERT INTO public.user_credentials (staff_id, password_hash, password_change_required)
-             VALUES ($1, $2, FALSE)
-             ON CONFLICT (staff_id) DO UPDATE SET
-               password_hash = EXCLUDED.password_hash,
-               password_change_required = FALSE,
-               updated_at = NOW()`,
-            [staffId, passwordHash],
-          );
-          await client.query("COMMIT");
-          console.log(`Admin account synchronized for ${rawAdminEmail}.`);
-        }
+        }, "Admin account synchronization");
       } catch (err) {
-        if (client) {
-          try {
-            await client.query("ROLLBACK");
-          } catch {
-            // Ignore rollback error
-          }
-        }
         console.error(
           "Failed to synchronize admin account:",
           err instanceof Error ? err.message : String(err),
         );
         process.exitCode = 1;
-      } finally {
-        if (client) {
-          client.release();
-        }
-        await adminPool.end();
       }
     }
   }
 } finally {
+  if (activePool) {
+    await activePool.end().catch(() => {});
+  }
   if (tempCaPath) {
     try {
       fs.unlinkSync(tempCaPath);

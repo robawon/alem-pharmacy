@@ -1,0 +1,413 @@
+
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async u (/app/.next/server/app/api/pharmacy-orders/route.js:1:1274)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:1273)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async /app/node_modules/@prisma/client/runtime/client.js:11:71631
+at async Promise.all (index 0)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71557)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+Staff API error: PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async l (/app/.next/server/app/api/staff/route.js:1:1290)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async /app/node_modules/@prisma/client/runtime/client.js:11:71631
+at async Promise.all (index 0)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71557)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+>>> Starting Next.js
+▲ Next.js 14.2.5
+- Local: http://localhost:3000
+✓ Starting...
+[startup] Running database preflight and migrations...
+✓ Ready in 3.3s
+TLS CA certificate configured from DATABASE_CA_CERT.
+Database preflight passed; running prisma migrate deploy...
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/catalog/route.js:1:1269)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:1273)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+Inventory API error: PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/inventory/route.js:1:1286)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/inventory/route.js:1:1286)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+Staff API error: PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async l (/app/.next/server/app/api/staff/route.js:1:1290)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async f (/app/.next/server/app/api/uploaded-prescriptions/route.js:1:1450)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async u (/app/.next/server/app/api/pharmacy-orders/route.js:1:1274)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:70920)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:69631)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273)
+at async e.execute (/app/node_modules/@prisma/client/runtime/client.js:57:815) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+⨯ PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:1273)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async /app/node_modules/@prisma/client/runtime/client.js:11:71631
+at async Promise.all (index 0)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71557)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273) {
+cause: [Object]
+}
+},
+clientVersion: '7.10.1'
+}
+Staff API error: PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async l (/app/.next/server/app/api/staff/route.js:1:1290)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async /app/node_modules/@prisma/client/runtime/client.js:11:71631
+at async Promise.all (index 0)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71557)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273) {
+cause: [Object]
+}
+},
+Staff API error: PrismaClientKnownRequestError:
+Invalid `prisma.staff_profiles.findUnique()` invocation:
+Too many database connections opened: remaining connection slots are reserved for roles with the SUPERUSER attribute
+at vn.handleRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:8640)
+at vn.handleAndLogRequestError (/app/node_modules/@prisma/client/runtime/client.js:65:7929)
+at vn.request (/app/node_modules/@prisma/client/runtime/client.js:65:7636)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async a (/app/node_modules/@prisma/client/runtime/client.js:99:6921)
+at async d (/app/.next/server/app/api/customer-orders/route.js:1:5154)
+at async l (/app/.next/server/app/api/staff/route.js:1:1290)
+at async /app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:36258
+at async eR.execute (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:26874)
+at async eR.handle (/app/node_modules/next/dist/compiled/next-server/app-route.runtime.prod.js:6:37512) {
+code: 'P2037',
+meta: {
+modelName: 'staff_profiles',
+driverAdapterError: J [DriverAdapterError]: TooManyConnections
+at eO.onError (/app/.next/server/chunks/8266.js:1:17620)
+at eO.performIO (/app/.next/server/chunks/8266.js:1:17560)
+at process.processTicksAndRejections (node:internal/process/task_queues:103:5)
+at async eO.queryRaw (/app/.next/server/chunks/8266.js:1:14262)
+at async /app/node_modules/@prisma/client/runtime/client.js:11:70479
+at async /app/node_modules/@prisma/client/runtime/client.js:11:71631
+at async Promise.all (index 0)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71557)
+at async e.interpretNode (/app/node_modules/@prisma/client/runtime/client.js:11:71857)
+at async e.run (/app/node_modules/@prisma/client/runtime/client.js:11:69273) {
+cause: [Object]
+}
+clientVersion: '7.10.1'
+}
+Loaded Prisma config from prisma.config.ts.
+Prisma schema loaded from prisma/schema.prisma.
+Datasource "db": PostgreSQL database "alem_pharmacy_db", schema "public" at "alem-pharmacy-db-rw.db-1837.svc.cluster.local:5432"
+Error: Schema engine error:
+FATAL: remaining connection slots are reserved for roles with the SUPERUSER attribute
+Failed to synchronize admin account: remaining connection slots are reserved for roles with the SUPERUSER attribute
+[startup] deploy-migrations.mjs exited with code 1

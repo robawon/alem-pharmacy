@@ -4,6 +4,7 @@ import { PrismaClient } from "@/generated/prisma/client";
 
 const globalForPrisma = globalThis as unknown as {
   prisma: PrismaClient | undefined;
+  prismaShutdownRegistered?: boolean;
 };
 
 function createMockPrisma(): PrismaClient {
@@ -78,9 +79,14 @@ function createPrismaClient(): PrismaClient {
     const effectiveConnectionString = ca
       ? stripSslModeForCustomCa(connectionString)
       : connectionString;
+    const parsedMax = Number.parseInt(process.env.DATABASE_POOL_MAX ?? "3", 10);
+    const max = Number.isFinite(parsedMax) && parsedMax > 0 ? parsedMax : 3;
     const adapter = new PrismaPg({
       connectionString: effectiveConnectionString,
-      connectionTimeoutMillis: 5000,
+      max,
+      idleTimeoutMillis: 10000,
+      connectionTimeoutMillis: 10000,
+      allowExitOnIdle: true,
       ...(ca ? { ssl: { ca, rejectUnauthorized: true } } : {}),
     });
     return new PrismaClient({ adapter });
@@ -92,6 +98,17 @@ function createPrismaClient(): PrismaClient {
 
 export const prisma = globalForPrisma.prisma ?? createPrismaClient();
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.prisma = prisma;
+globalForPrisma.prisma = prisma;
+
+if (
+  !globalForPrisma.prismaShutdownRegistered &&
+  typeof process !== "undefined" &&
+  typeof process.once === "function"
+) {
+  globalForPrisma.prismaShutdownRegistered = true;
+  const disconnect = () => {
+    void prisma.$disconnect().catch(() => {});
+  };
+  process.once("SIGTERM", disconnect);
+  process.once("SIGINT", disconnect);
 }

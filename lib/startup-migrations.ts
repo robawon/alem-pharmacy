@@ -2,14 +2,20 @@ import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 
+const globalForStartup = globalThis as unknown as {
+  __alemStartupMigrationsStarted?: boolean;
+};
+
 export async function runStartupMigrations() {
   if (
+    globalForStartup.__alemStartupMigrationsStarted ||
     process.env.NODE_ENV !== "production" ||
     process.env.NEXT_PHASE === "phase-production-build" ||
     !process.env.DATABASE_URL
   ) {
     return;
   }
+  globalForStartup.__alemStartupMigrationsStarted = true;
 
   try {
     const scriptPath = [
