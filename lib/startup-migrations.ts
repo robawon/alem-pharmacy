@@ -30,9 +30,9 @@ export async function runStartupMigrations() {
     });
 
     const killTimer = setTimeout(() => {
-      console.error("[startup] deploy-migrations.mjs timed out after 15s.");
+      console.error("[startup] deploy-migrations.mjs timed out after 60s.");
       child.kill("SIGTERM");
-    }, 15000);
+    }, 60000);
 
     child.on("error", (err) => {
       clearTimeout(killTimer);

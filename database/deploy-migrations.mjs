@@ -194,6 +194,7 @@ try {
 
 try {
   if (process.exitCode !== 1) {
+    console.log("Database preflight passed; running prisma migrate deploy...");
     const result = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
       stdio: "inherit",
       env: childEnv,
@@ -204,6 +205,8 @@ try {
       process.exitCode = 1;
     } else if (result.status !== 0) {
       process.exitCode = result.status ?? 1;
+    } else {
+      console.log("Prisma migrate deploy finished.");
     }
   }
 
