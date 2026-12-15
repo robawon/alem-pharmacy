@@ -106,20 +106,28 @@ export async function POST(request: Request) {
       "meta" in error &&
       typeof error.meta === "object" &&
       error.meta !== null
-        ? {
-            dbCode:
-              "code" in error.meta ? String(error.meta.code) : undefined,
-            dbMessage:
-              "message" in error.meta
-                ? String(error.meta.message)
-                : undefined,
-          }
+        ? (error.meta as Record<string, unknown>)
+        : undefined;
+    const driverAdapterError =
+      errorMeta &&
+      typeof errorMeta.driverAdapterError === "object" &&
+      errorMeta.driverAdapterError !== null
+        ? (errorMeta.driverAdapterError as Record<string, unknown>)
+        : undefined;
+    const driverCause =
+      driverAdapterError && "cause" in driverAdapterError
+        ? driverAdapterError.cause
+        : undefined;
+    const errorMessage =
+      error instanceof Error
+        ? error.message.replace(/postgres(?:ql)?:\/\/[^\s'"]+/gi, "[REDACTED_URL]")
         : undefined;
     console.error("Login request failed.", {
       phase,
       errorType,
       errorCode,
-      ...errorMeta,
+      driverCause,
+      errorMessage,
     });
 
     return Response.json(
