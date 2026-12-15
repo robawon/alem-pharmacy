@@ -1,4 +1,7 @@
 import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { fileURLToPath } from "node:url";
 import pg from "pg";
 
@@ -6,6 +9,23 @@ const prismaCli = fileURLToPath(
   new URL("../node_modules/prisma/build/index.js", import.meta.url),
 );
 const baselineName = "20261212_initial_baseline";
+
+function resolveCaCert() {
+  const raw = process.env.DATABASE_CA_CERT?.trim();
+  if (!raw) return undefined;
+  if (raw.includes("-----BEGIN CERTIFICATE-----")) {
+    return raw.replace(/\\n/g, "\n");
+  }
+  try {
+    const decoded = Buffer.from(raw, "base64").toString("utf8");
+    if (decoded.includes("-----BEGIN CERTIFICATE-----")) {
+      return decoded;
+    }
+  } catch {
+    // Ignore invalid base64
+  }
+  return raw;
+}
 
 if (!process.env.DATABASE_URL) {
   console.error("DATABASE_URL is required; no database was changed.");
@@ -44,7 +64,19 @@ if (databaseHost !== expectedDatabaseHost) {
   process.exit(1);
 }
 
-const pool = new pg.Pool({ connectionString: process.env.DATABASE_URL });
+const caCert = resolveCaCert();
+let tempCaPath;
+const childEnv = { ...process.env };
+if (caCert && !childEnv.PGSSLROOTCERT) {
+  tempCaPath = path.join(os.tmpdir(), `aletcloud-ca-${process.pid}.pem`);
+  fs.writeFileSync(tempCaPath, caCert, { mode: 0o600 });
+  childEnv.PGSSLROOTCERT = tempCaPath;
+}
+
+const pool = new pg.Pool({
+  connectionString: process.env.DATABASE_URL,
+  ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
+});
 
 try {
   const version = await pool.query(
@@ -112,25 +144,40 @@ try {
       process.exitCode = 1;
     }
   }
-} catch {
+} catch (error) {
+  const code =
+    typeof error === "object" && error !== null && "code" in error
+      ? String(error.code)
+      : "UNKNOWN";
+  const detail = error instanceof Error ? error.message : "Unknown error";
   console.error(
-    "Database preflight failed; no migration was run. Check database connectivity and catalog permissions without sharing the connection string.",
+    `Database preflight failed (${code}: ${detail}); no migration was run. Check database connectivity, TLS CA certificate, and catalog permissions without sharing the connection string.`,
   );
   process.exitCode = 1;
 } finally {
   await pool.end();
 }
 
-if (process.exitCode !== 1) {
-  const result = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
-    stdio: "inherit",
-    env: process.env,
-  });
+try {
+  if (process.exitCode !== 1) {
+    const result = spawnSync(process.execPath, [prismaCli, "migrate", "deploy"], {
+      stdio: "inherit",
+      env: childEnv,
+    });
 
-  if (result.error) {
-    console.error("Could not start Prisma migration deployment.");
-    process.exitCode = 1;
-  } else if (result.status !== 0) {
-    process.exitCode = result.status ?? 1;
+    if (result.error) {
+      console.error("Could not start Prisma migration deployment.");
+      process.exitCode = 1;
+    } else if (result.status !== 0) {
+      process.exitCode = result.status ?? 1;
+    }
+  }
+} finally {
+  if (tempCaPath) {
+    try {
+      fs.unlinkSync(tempCaPath);
+    } catch {
+      // Ignore cleanup failure
+    }
   }
 }

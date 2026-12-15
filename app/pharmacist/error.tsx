@@ -1,4 +1,4 @@
-﻿"use client";
+"use client";
 
 import { AlertTriangle, RefreshCw, Home } from "lucide-react";
 import { useEffect } from "react";

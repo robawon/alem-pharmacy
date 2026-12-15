@@ -100,7 +100,27 @@ export async function POST(request: Request) {
       typeof error.code === "string"
         ? error.code
         : undefined;
-    console.error("Login request failed.", { phase, errorType, errorCode });
+    const errorMeta =
+      typeof error === "object" &&
+      error !== null &&
+      "meta" in error &&
+      typeof error.meta === "object" &&
+      error.meta !== null
+        ? {
+            dbCode:
+              "code" in error.meta ? String(error.meta.code) : undefined,
+            dbMessage:
+              "message" in error.meta
+                ? String(error.meta.message)
+                : undefined,
+          }
+        : undefined;
+    console.error("Login request failed.", {
+      phase,
+      errorType,
+      errorCode,
+      ...errorMeta,
+    });
 
     return Response.json(
       {
