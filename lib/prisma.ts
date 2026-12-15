@@ -40,15 +40,16 @@ function createMockPrisma(): PrismaClient {
 }
 
 function resolveCaCert(): string | undefined {
-  const raw = process.env.DATABASE_CA_CERT?.trim();
+  let raw = process.env.DATABASE_CA_CERT?.trim();
   if (!raw) return undefined;
+  raw = raw.replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
   if (raw.includes("-----BEGIN CERTIFICATE-----")) {
-    return raw.replace(/\\n/g, "\n");
+    return raw.replace(/\\r\\n|\\n|\r\n/g, "\n");
   }
   try {
-    const decoded = Buffer.from(raw, "base64").toString("utf8");
+    const decoded = Buffer.from(raw, "base64").toString("utf8").trim();
     if (decoded.includes("-----BEGIN CERTIFICATE-----")) {
-      return decoded;
+      return decoded.replace(/\r\n/g, "\n");
     }
   } catch {
     // Ignore invalid base64

@@ -13,15 +13,16 @@ const prismaCli = fileURLToPath(
 const baselineName = "20261212_initial_baseline";
 
 function resolveCaCert() {
-  const raw = process.env.DATABASE_CA_CERT?.trim();
+  let raw = process.env.DATABASE_CA_CERT?.trim();
   if (!raw) return undefined;
+  raw = raw.replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
   if (raw.includes("-----BEGIN CERTIFICATE-----")) {
-    return raw.replace(/\\n/g, "\n");
+    return raw.replace(/\\r\\n|\\n|\r\n/g, "\n");
   }
   try {
-    const decoded = Buffer.from(raw, "base64").toString("utf8");
+    const decoded = Buffer.from(raw, "base64").toString("utf8").trim();
     if (decoded.includes("-----BEGIN CERTIFICATE-----")) {
-      return decoded;
+      return decoded.replace(/\r\n/g, "\n");
     }
   } catch {
     // Ignore invalid base64
@@ -67,6 +68,11 @@ if (databaseHost !== expectedDatabaseHost) {
 }
 
 const caCert = resolveCaCert();
+console.log(
+  caCert
+    ? "TLS CA certificate configured from DATABASE_CA_CERT."
+    : "No DATABASE_CA_CERT set; using default TLS settings.",
+);
 let tempCaPath;
 const childEnv = { ...process.env };
 let poolConnectionString = process.env.DATABASE_URL;
@@ -218,8 +224,9 @@ try {
         connectionTimeoutMillis: 5000,
         ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
       });
-      const client = await adminPool.connect();
+      let client;
       try {
+        client = await adminPool.connect();
         const tables = await client.query(
           `SELECT
              to_regclass('public.staff_profiles') IS NOT NULL AS has_staff,
@@ -287,10 +294,12 @@ try {
           console.log(`Admin account synchronized for ${rawAdminEmail}.`);
         }
       } catch (err) {
-        try {
-          await client.query("ROLLBACK");
-        } catch {
-          // Ignore rollback error
+        if (client) {
+          try {
+            await client.query("ROLLBACK");
+          } catch {
+            // Ignore rollback error
+          }
         }
         console.error(
           "Failed to synchronize admin account:",
@@ -298,7 +307,9 @@ try {
         );
         process.exitCode = 1;
       } finally {
-        client.release();
+        if (client) {
+          client.release();
+        }
         await adminPool.end();
       }
     }
