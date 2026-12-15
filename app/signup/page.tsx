@@ -55,9 +55,15 @@ export default function SignUpPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name: fullName.trim(), email: email.trim(), password, role: selectedRole }),
       });
-      const result = await response.json();
+      const rawText = await response.text();
+      let result: { success?: boolean; message?: string } = {};
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`Server error (HTTP ${response.status}). Please try again shortly.`);
+      }
       if (!response.ok || !result.success) throw new Error(result.message || "Sign up failed.");
-      setSuccess(result.message);
+      setSuccess(result.message ?? "Account created.");
       setFullName("");
       setEmail("");
       setPassword("");

@@ -1,8 +1,10 @@
 import { spawnSync } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import bcrypt from "bcryptjs";
 import pg from "pg";
 
 const prismaCli = fileURLToPath(
@@ -75,6 +77,7 @@ if (caCert && !childEnv.PGSSLROOTCERT) {
 
 const pool = new pg.Pool({
   connectionString: process.env.DATABASE_URL,
+  connectionTimeoutMillis: 5000,
   ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
 });
 
@@ -170,6 +173,109 @@ try {
       process.exitCode = 1;
     } else if (result.status !== 0) {
       process.exitCode = result.status ?? 1;
+    }
+  }
+
+  const rawAdminEmail = process.env.ADMIN_EMAIL?.trim().toLowerCase();
+  const rawAdminPassword = process.env.ADMIN_PASSWORD;
+  if (rawAdminEmail && rawAdminPassword) {
+    if (
+      rawAdminPassword.length < 6 ||
+      Buffer.byteLength(rawAdminPassword, "utf8") > 72
+    ) {
+      console.error(
+        "ADMIN_PASSWORD must be between 6 characters and 72 bytes; admin account not updated.",
+      );
+      process.exitCode = 1;
+    } else {
+      const adminPool = new pg.Pool({
+        connectionString: process.env.DATABASE_URL,
+        connectionTimeoutMillis: 5000,
+        ...(caCert ? { ssl: { ca: caCert, rejectUnauthorized: true } } : {}),
+      });
+      const client = await adminPool.connect();
+      try {
+        const tables = await client.query(
+          `SELECT
+             to_regclass('public.staff_profiles') IS NOT NULL AS has_staff,
+             to_regclass('public.user_credentials') IS NOT NULL AS has_creds`,
+        );
+        if (tables.rows[0]?.has_staff && tables.rows[0]?.has_creds) {
+          const passwordHash = await bcrypt.hash(rawAdminPassword, 12);
+          const adminName =
+            process.env.ADMIN_NAME?.trim() || "System Administrator";
+
+          await client.query("BEGIN");
+          let staffId;
+          const byEmail = await client.query(
+            `SELECT id FROM public.staff_profiles WHERE LOWER(email) = $1 LIMIT 1`,
+            [rawAdminEmail],
+          );
+
+          if (byEmail.rows[0]?.id) {
+            staffId = byEmail.rows[0].id;
+            await client.query(
+              `UPDATE public.staff_profiles
+               SET email = $2,
+                   role = 'admin',
+                   status = 'active',
+                   is_verified = TRUE,
+                   is_active = TRUE
+               WHERE id = $1`,
+              [staffId, rawAdminEmail],
+            );
+          } else {
+            const existingAdmin = await client.query(
+              `SELECT id FROM public.staff_profiles WHERE role = 'admin' ORDER BY joined_at ASC LIMIT 1`,
+            );
+            if (existingAdmin.rows[0]?.id) {
+              staffId = existingAdmin.rows[0].id;
+              await client.query(
+                `UPDATE public.staff_profiles
+                 SET email = $2,
+                     status = 'active',
+                     is_verified = TRUE,
+                     is_active = TRUE
+                 WHERE id = $1`,
+                [staffId, rawAdminEmail],
+              );
+            } else {
+              staffId = randomUUID();
+              await client.query(
+                `INSERT INTO public.staff_profiles (id, name, email, role, status, is_verified, is_active)
+                 VALUES ($1, $2, $3, 'admin', 'active', TRUE, TRUE)`,
+                [staffId, adminName, rawAdminEmail],
+              );
+            }
+          }
+
+          await client.query(
+            `INSERT INTO public.user_credentials (staff_id, password_hash, password_change_required)
+             VALUES ($1, $2, FALSE)
+             ON CONFLICT (staff_id) DO UPDATE SET
+               password_hash = EXCLUDED.password_hash,
+               password_change_required = FALSE,
+               updated_at = NOW()`,
+            [staffId, passwordHash],
+          );
+          await client.query("COMMIT");
+          console.log(`Admin account synchronized for ${rawAdminEmail}.`);
+        }
+      } catch (err) {
+        try {
+          await client.query("ROLLBACK");
+        } catch {
+          // Ignore rollback error
+        }
+        console.error(
+          "Failed to synchronize admin account:",
+          err instanceof Error ? err.message : String(err),
+        );
+        process.exitCode = 1;
+      } finally {
+        client.release();
+        await adminPool.end();
+      }
     }
   }
 } finally {

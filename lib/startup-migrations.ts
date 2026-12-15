@@ -1,4 +1,4 @@
-import { spawnSync } from "child_process";
+import { spawn } from "child_process";
 import fs from "fs";
 import path from "path";
 
@@ -24,23 +24,29 @@ export async function runStartupMigrations() {
     }
 
     console.log("[startup] Running database preflight and migrations...");
-    const result = spawnSync(process.execPath, [scriptPath], {
+    const child = spawn(process.execPath, [scriptPath], {
       stdio: "inherit",
       env: process.env,
     });
 
-    if (result.error) {
-      console.error(
-        "[startup] Failed to run deploy-migrations.mjs:",
-        result.error.message,
-      );
-    } else if (result.status !== 0) {
-      console.error(
-        `[startup] deploy-migrations.mjs exited with code ${result.status}`,
-      );
-    } else {
-      console.log("[startup] Database preflight and migrations completed.");
-    }
+    const killTimer = setTimeout(() => {
+      console.error("[startup] deploy-migrations.mjs timed out after 15s.");
+      child.kill("SIGTERM");
+    }, 15000);
+
+    child.on("error", (err) => {
+      clearTimeout(killTimer);
+      console.error("[startup] Failed to run deploy-migrations.mjs:", err.message);
+    });
+
+    child.on("exit", (code) => {
+      clearTimeout(killTimer);
+      if (code === 0) {
+        console.log("[startup] Database preflight and migrations completed.");
+      } else {
+        console.error(`[startup] deploy-migrations.mjs exited with code ${code}`);
+      }
+    });
   } catch (error) {
     console.error(
       "[startup] Database migration check error:",

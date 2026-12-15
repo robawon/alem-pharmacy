@@ -65,6 +65,7 @@ function createPrismaClient(): PrismaClient {
     const ca = resolveCaCert();
     const adapter = new PrismaPg({
       connectionString,
+      connectionTimeoutMillis: 5000,
       ...(ca ? { ssl: { ca, rejectUnauthorized: true } } : {}),
     });
     return new PrismaClient({ adapter });

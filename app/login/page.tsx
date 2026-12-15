@@ -79,7 +79,13 @@ export default function LoginPage() {
         }),
       });
 
-      const result = await response.json();
+      const rawText = await response.text();
+      let result: { success?: boolean; message?: string; user?: any } = {};
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`Server error (HTTP ${response.status}). Please try again shortly.`);
+      }
 
       if (!response.ok || !result.success || !result.user) {
         throw new Error(result.message || "Login failed. Please try again.");
@@ -125,7 +131,13 @@ export default function LoginPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ email: normalizedEmail }),
       });
-      const result = await response.json();
+      const rawText = await response.text();
+      let result: { success?: boolean; message?: string } = {};
+      try {
+        result = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        throw new Error(`Server error (HTTP ${response.status}). Please try again shortly.`);
+      }
       if (!response.ok || !result.success) throw new Error(result.message || "Unable to send reset email.");
       setResetSuccess(result.message || "If an account exists for that address, a reset link has been sent.");
       setResetEmail("");
