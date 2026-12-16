@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { createSession, getSession } from "@/lib/auth";
 import { hashPassword, verifyPassword } from "@/lib/password";
+import { invalidateAccountSwitchAuthorizations } from "@/lib/account-switch-invalidation";
 
 export async function POST(request: Request) {
   const session = await getSession({ allowPasswordChange: true });
@@ -28,10 +29,12 @@ export async function POST(request: Request) {
         where: { staff_id: session.id },
         data: {
           password_hash: await hashPassword(newPassword),
+          credential_version: { increment: 1 },
           password_change_required: false,
           updated_at: new Date(),
         },
       });
+      await invalidateAccountSwitchAuthorizations(tx, session.id, session.id, session.role);
       await tx.audit_logs.create({
         data: {
           action_type: "PASSWORD_CHANGED",

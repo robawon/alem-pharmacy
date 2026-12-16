@@ -21,6 +21,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/ui/Logo";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
+import { AccountSwitcher } from "./AccountSwitcher";
 
 export function CustomerSidebar() {
   const { currentUser, customerOrders, logout } = useStore();
@@ -180,6 +181,8 @@ export function CustomerSidebar() {
               </div>
             </div>
           </div>
+
+          <AccountSwitcher />
 
           {/* View Profile Button */}
           <Button

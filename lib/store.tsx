@@ -138,6 +138,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           setCurrentUser({
             id: result.user.id,
             name: result.user.name,
+            email: result.user.email,
             role: result.user.role,
             avatarUrl: result.user.avatarUrl,
             passwordChangeRequired: result.user.passwordChangeRequired === true,

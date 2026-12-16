@@ -49,6 +49,13 @@ export async function middleware(request: NextRequest) {
     const secret = process.env.SESSION_SECRET;
     if (!secret) throw new Error("SESSION_SECRET is not configured");
     const { payload } = await jwtVerify(token, new TextEncoder().encode(secret));
+    if (
+      typeof payload.sessionId !== "string" ||
+      typeof payload.rootId !== "string" ||
+      typeof payload.id !== "string"
+    ) {
+      throw new Error("Session requires reauthentication");
+    }
     const role = typeof payload.role === "string" ? payload.role : "";
     const passwordChangeRequired = payload.passwordChangeRequired === true;
 
@@ -88,6 +95,12 @@ export async function middleware(request: NextRequest) {
     return NextResponse.next();
   } catch {
     if (PUBLIC_PATHS.includes(pathname)) return NextResponse.next();
+    if (pathname.startsWith("/api/")) {
+      return NextResponse.json(
+        { success: false, message: "Unauthorized" },
+        { status: 401 },
+      );
+    }
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("next", pathname);

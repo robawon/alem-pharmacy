@@ -22,6 +22,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/ui/Logo";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
+import { AccountSwitcher } from "./AccountSwitcher";
 
 const ADMIN_NAV_ITEMS = [
   { href: "/admin", label: "Dashboard Overview", icon: LayoutDashboard },
@@ -130,6 +131,8 @@ export function AdminSidebar() {
               </div>
             </div>
           </div>
+
+          <AccountSwitcher />
 
           {/* View Profile Button */}
           <Button

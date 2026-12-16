@@ -8,6 +8,7 @@ import { Users, ShieldCheck, KeyRound, Wifi, Clock3 } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { Badge } from "@/components/ui/badge";
 import { AdminResetPasswordModal, TargetUser } from "@/components/admin/AdminResetPasswordModal";
+import { AccountSwitchAuthorizationManager } from "@/components/admin/AccountSwitchAuthorizationManager";
 
 export default function AdminStaffPage() {
   const { staffProfiles, refreshDashboardData } = useStore();
@@ -58,6 +59,8 @@ export default function AdminStaffPage() {
             </CardContent>
           </Card>
         </div>
+
+        <AccountSwitchAuthorizationManager staff={staffProfiles} />
 
         <Card>
           <CardHeader>

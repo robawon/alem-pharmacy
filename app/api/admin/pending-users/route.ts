@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
+import { invalidateAccountSwitchAuthorizations } from "@/lib/account-switch-invalidation";
 
 export async function GET() {
   const session = await getSession();
@@ -41,6 +42,16 @@ export async function PATCH(request: Request) {
           status: approved ? "active" : "suspended",
         },
       });
+      if (!approved) {
+        await invalidateAccountSwitchAuthorizations(
+          tx,
+          id,
+          session.id,
+          session.role,
+          "account_rejected",
+          true,
+        );
+      }
       await tx.audit_logs.create({
         data: {
           action_type: approved ? "ACCOUNT_APPROVED" : "ACCOUNT_REJECTED",

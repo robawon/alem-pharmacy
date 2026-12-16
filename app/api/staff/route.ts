@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { getSession } from "@/lib/auth";
+import { invalidateAccountSwitchAuthorizations } from "@/lib/account-switch-invalidation";
 
 export async function GET() {
   try {
@@ -66,7 +67,22 @@ export async function PATCH(request: Request) {
     if (body.avatar_url !== undefined) data.avatar_url = body.avatar_url === null ? null : String(body.avatar_url);
     if (body.is_verified !== undefined) data.is_verified = Boolean(body.is_verified);
     if (Object.keys(data).length === 0) return NextResponse.json({ success: false, message: "No fields supplied" }, { status: 400 });
-    const staff = await prisma.staff_profiles.update({ where: { id }, data });
+    const staff = await prisma.$transaction(async (tx) => {
+      const updated = await tx.staff_profiles.update({ where: { id }, data });
+      const invalidating =
+        (updated.status !== "active" || !updated.is_active || !updated.is_verified || updated.role === "customer");
+      if (invalidating) {
+        await invalidateAccountSwitchAuthorizations(
+          tx,
+          id,
+          session.id,
+          session.role,
+          "account_status_or_role_changed",
+          true,
+        );
+      }
+      return updated;
+    });
     return NextResponse.json({ success: true, data: staff });
   } catch (error) {
     console.error("Staff update error:", error);
@@ -81,7 +97,17 @@ export async function DELETE(request: Request) {
   try {
     const id = new URL(request.url).searchParams.get("id");
     if (!id) return NextResponse.json({ success: false, message: "Staff ID is required" }, { status: 400 });
-    await prisma.staff_profiles.delete({ where: { id } });
+    await prisma.$transaction(async (tx) => {
+      await invalidateAccountSwitchAuthorizations(
+        tx,
+        id,
+        session.id,
+        session.role,
+        "account_deleted",
+        true,
+      );
+      await tx.staff_profiles.delete({ where: { id } });
+    });
     return NextResponse.json({ success: true });
   } catch (error) {
     console.error("Staff delete error:", error);

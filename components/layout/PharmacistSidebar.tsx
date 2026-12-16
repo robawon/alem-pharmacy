@@ -20,6 +20,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Logo } from "@/components/ui/Logo";
 import { ProfileAvatar } from "@/components/ui/ProfileAvatar";
+import { AccountSwitcher } from "./AccountSwitcher";
 
 export function PharmacistSidebar() {
   const { currentUser, prescriptions, logout } = useStore();
@@ -154,6 +155,8 @@ export function PharmacistSidebar() {
               </div>
             </div>
           </div>
+
+          <AccountSwitcher />
 
           {/* View Profile Button */}
           <Button

@@ -76,6 +76,8 @@ export async function POST(request: Request) {
       email: account.email,
       name: account.name,
       role: account.role,
+      rootId: account.id,
+      sessionId: "",
       passwordChangeRequired: account.password_change_required,
     });
 

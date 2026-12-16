@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { hashPassword } from "@/lib/password";
+import { invalidateAccountSwitchAuthorizations } from "@/lib/account-switch-invalidation";
 
 export async function POST(request: Request) {
   try {
@@ -26,10 +27,12 @@ export async function POST(request: Request) {
         where: { staff_id: reset.staff_id },
         data: {
           password_hash: passwordHash,
+          credential_version: { increment: 1 },
           password_change_required: false,
           updated_at: now,
         },
       });
+      await invalidateAccountSwitchAuthorizations(tx, reset.staff_id, reset.staff_id, "system");
       await tx.audit_logs.create({
         data: {
           action_type: "PASSWORD_RESET",

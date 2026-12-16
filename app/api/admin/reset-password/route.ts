@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { prisma } from "@/lib/prisma";
 import { hashPassword } from "@/lib/password";
 import { getSession } from "@/lib/auth";
+import { invalidateAccountSwitchAuthorizations } from "@/lib/account-switch-invalidation";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
@@ -41,6 +42,7 @@ export async function POST(req: NextRequest) {
         where: { staff_id: userId },
         update: {
           password_hash: passwordHash,
+          credential_version: { increment: 1 },
           password_change_required: true,
           updated_at: new Date(),
         },
@@ -50,6 +52,7 @@ export async function POST(req: NextRequest) {
           password_change_required: true,
         },
       });
+      await invalidateAccountSwitchAuthorizations(tx, userId, session.id, session.role);
       await tx.audit_logs.create({
         data: {
           action_type: "password_reset",

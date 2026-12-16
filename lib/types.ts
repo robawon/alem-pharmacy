@@ -16,6 +16,7 @@ export interface StaffProfile {
 export interface CurrentUser {
   id: string;
   name: string;
+  email?: string;
   role: Role;
   avatarUrl?: string;
   passwordChangeRequired?: boolean;
