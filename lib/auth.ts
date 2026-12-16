@@ -28,7 +28,21 @@ export type SessionUser = {
   sessionId: string;
   avatarUrl?: string;
   passwordChangeRequired: boolean;
+  canSwitchAccounts?: boolean;
 };
+
+export async function hasMultiRoleSwitchAccess(
+  rootId: string,
+  rootRole: string,
+): Promise<boolean> {
+  if (rootRole === "customer") return false;
+  if (rootRole === "admin") return true;
+  const grant = await prisma.account_switch_authorizations.findFirst({
+    where: { owner_staff_id: rootId },
+    select: { owner_staff_id: true },
+  });
+  return Boolean(grant);
+}
 
 export type GetSessionOptions = {
   allowPasswordChange?: boolean;
@@ -301,10 +315,11 @@ export async function switchActiveAccount(
       },
     });
 
-    return { target };
+    return { target, rootRole: root.role };
   });
   if ("error" in switched) throw new Error(switched.error);
 
+  const canSwitchAccounts = await hasMultiRoleSwitchAccess(session.rootId, switched.rootRole);
   const activeUser: SessionUser = {
     id: switched.target.id,
     email: switched.target.email,
@@ -314,8 +329,18 @@ export async function switchActiveAccount(
     sessionId,
     avatarUrl: switched.target.avatar_url ?? undefined,
     passwordChangeRequired: switched.target.user_credentials!.password_change_required,
+    canSwitchAccounts,
   };
-  const token = await new SignJWT(activeUser)
+  const token = await new SignJWT({
+    id: activeUser.id,
+    email: activeUser.email,
+    name: activeUser.name,
+    role: activeUser.role,
+    rootId: activeUser.rootId,
+    sessionId: activeUser.sessionId,
+    avatarUrl: activeUser.avatarUrl,
+    passwordChangeRequired: activeUser.passwordChangeRequired,
+  })
     .setProtectedHeader({ alg: "HS256" })
     .setIssuedAt()
     .setExpirationTime(Math.floor(expiresAt.getTime() / 1000))
@@ -475,6 +500,8 @@ export async function getSession(
     }
   }
 
+  const canSwitchAccounts = await hasMultiRoleSwitchAccess(root.id, root.role);
+
   return {
     id: profile.id,
     email: profile.email,
@@ -484,6 +511,7 @@ export async function getSession(
     sessionId,
     avatarUrl: profile.avatar_url ?? undefined,
     passwordChangeRequired: profile.user_credentials.password_change_required,
+    canSwitchAccounts,
   };
 }
 

@@ -104,6 +104,9 @@ interface StoreContextType extends State {
   cancelInPersonOrder: (orderId: string) => void;
   // Dashboard refresh
   refreshDashboardData: () => Promise<void>;
+  switchSuccessNotice: string | null;
+  dismissSwitchNotice: () => void;
+  applySwitchedUser: (user: CurrentUser) => void;
 }
 
 const StoreContext = createContext<StoreContextType | undefined>(undefined);
@@ -126,6 +129,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [customerCart, setCustomerCart] = useState<CartItem[]>([]);
   const [uploadedPrescriptions, setUploadedPrescriptions] = useState<CustomerPrescriptionUpload[]>([]);
   const [inPersonOrders, setInPersonOrders] = useState<InPersonOrder[]>([]);
+  const [switchSuccessNotice, setSwitchSuccessNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!switchSuccessNotice) return;
+    const timer = window.setTimeout(() => setSwitchSuccessNotice(null), 5000);
+    return () => window.clearTimeout(timer);
+  }, [switchSuccessNotice]);
 
   useEffect(() => {
     let mounted = true;
@@ -142,6 +152,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             role: result.user.role,
             avatarUrl: result.user.avatarUrl,
             passwordChangeRequired: result.user.passwordChangeRequired === true,
+            canSwitchAccounts: result.user.canSwitchAccounts === true,
           });
         }
       } catch (error) { console.error("Failed to restore session:", error); }
@@ -298,10 +309,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }
   }, [currentUser]);
 
+  const dismissSwitchNotice = useCallback(() => {
+    setSwitchSuccessNotice(null);
+  }, []);
+
+  const applySwitchedUser = useCallback((user: CurrentUser) => {
+    setCart([]);
+    setParkedCarts([]);
+    setActiveDiscount(null);
+    setCustomerCart([]);
+    setCurrentUser(user);
+    const roleLabel =
+      user.role === "admin" ? "System Admin" :
+      user.role === "pharmacist" ? "Pharmacist" :
+      user.role === "cashier" ? "Cashier" :
+      user.role === "inventory" ? "Inventory Clerk" :
+      user.role;
+    setSwitchSuccessNotice(`Switched to ${user.name} (${roleLabel})`);
+  }, []);
+
   const logout = useCallback(async () => {
     const response = await fetch("/api/auth/logout", { method: "POST", cache: "no-store" });
     const result = await response.json();
     if (!response.ok || !result.success) throw new Error(result.message || "Unable to log out.");
+    setSwitchSuccessNotice(null);
     setCurrentUser(null);
   }, []);
 
@@ -1364,7 +1395,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     updateCustomerCartQty, placeCustomerOrder, uploadCustomerPrescription,
     addCatalogItem, updateCustomerOrderStatus, markCustomerOrderAsViewed, markInPersonOrderAsViewed, approveUploadedPrescription, rejectUploadedPrescription,
     createInPersonOrder, receiveInPersonOrder, completeInPersonOrder, cancelInPersonOrder,
-    refreshDashboardData,
+    refreshDashboardData, switchSuccessNotice, dismissSwitchNotice, applySwitchedUser,
   }), [
     dbReady, currentUser, staffProfilesWithPresence, inventory, prescriptions, cart, auditLogs,
     completedSales, parkedCarts, activeDiscount, shiftOpenFloat, unifiedCatalog,
@@ -1377,8 +1408,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     updateCustomerCartQty, placeCustomerOrder, uploadCustomerPrescription,
     addCatalogItem, updateCustomerOrderStatus, markCustomerOrderAsViewed, markInPersonOrderAsViewed, approveUploadedPrescription, rejectUploadedPrescription,
     createInPersonOrder, receiveInPersonOrder, completeInPersonOrder, cancelInPersonOrder,
-    refreshDashboardData,
-    markCustomerOrderAsViewed, markInPersonOrderAsViewed,
+    refreshDashboardData, switchSuccessNotice, dismissSwitchNotice, applySwitchedUser,
   ]);
 
   return <StoreContext.Provider value={value}>{children}</StoreContext.Provider>;

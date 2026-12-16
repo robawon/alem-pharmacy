@@ -1,7 +1,7 @@
 
 import { prisma } from "@/lib/prisma";
 import { verifyPassword } from "@/lib/password";
-import { createSession } from "@/lib/auth";
+import { createSession, hasMultiRoleSwitchAccess } from "@/lib/auth";
 
 type StaffAccount = {
   id: string;
@@ -81,6 +81,8 @@ export async function POST(request: Request) {
       passwordChangeRequired: account.password_change_required,
     });
 
+    const canSwitchAccounts = await hasMultiRoleSwitchAccess(account.id, account.role);
+
     return Response.json({
       success: true,
       message: "Login successful.",
@@ -91,6 +93,7 @@ export async function POST(request: Request) {
         name: account.name,
         role: account.role,
         passwordChangeRequired: account.password_change_required,
+        canSwitchAccounts,
       },
     });
   } catch (error) {

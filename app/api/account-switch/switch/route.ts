@@ -44,6 +44,7 @@ export async function POST(request: Request) {
         role: active.role,
         avatarUrl: active.avatarUrl,
         passwordChangeRequired: active.passwordChangeRequired,
+        canSwitchAccounts: active.canSwitchAccounts === true,
       },
       destination: HOME_BY_ROLE[active.role] ?? "/",
     });

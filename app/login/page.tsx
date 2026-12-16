@@ -99,8 +99,10 @@ export default function LoginPage() {
       login({
         id: user.id,
         name: user.name,
+        email: user.email,
         role: user.role,
         passwordChangeRequired: user.passwordChangeRequired,
+        canSwitchAccounts: user.canSwitchAccounts === true,
       });
 
       router.push(route);

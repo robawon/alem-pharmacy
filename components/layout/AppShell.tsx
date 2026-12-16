@@ -12,6 +12,8 @@ import {
   UserCircle2,
   LogOut,
   ShieldCheck,
+  CheckCircle2,
+  X,
 } from "lucide-react";
 import { useStore } from "@/lib/store";
 import { Role } from "@/lib/types";
@@ -47,7 +49,7 @@ export function AppShell({
   requiredRole: Role;
   children: React.ReactNode;
 }) {
-  const { currentUser, logout, dbReady } = useStore();
+  const { currentUser, logout, dbReady, switchSuccessNotice, dismissSwitchNotice } = useStore();
   const router = useRouter();
   const pathname = usePathname();
 
@@ -75,10 +77,30 @@ export function AppShell({
     );
   }
 
+  const switchToast = switchSuccessNotice ? (
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed right-4 top-4 z-[80] flex max-w-sm items-center gap-3 rounded-lg border border-teal-500/40 bg-slate-900/95 px-4 py-3 text-sm text-white shadow-xl backdrop-blur-md animate-in fade-in slide-in-from-top-2 duration-150"
+    >
+      <CheckCircle2 className="h-4 w-4 shrink-0 text-teal-400" />
+      <p className="flex-1 text-xs font-medium text-slate-100">{switchSuccessNotice}</p>
+      <button
+        type="button"
+        onClick={dismissSwitchNotice}
+        className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-teal-500"
+        aria-label="Dismiss notification"
+      >
+        <X className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  ) : null;
+
   // Use dedicated AdminSidebar for admin role
   if (requiredRole === "admin") {
     return (
       <div className="flex min-h-screen bg-background">
+        {switchToast}
         <AdminSidebar />
         <main className="flex-1 overflow-y-auto p-6 md:p-8">{children}</main>
       </div>
@@ -89,6 +111,7 @@ export function AppShell({
   if (requiredRole === "pharmacist") {
     return (
       <div className="flex min-h-screen bg-background">
+        {switchToast}
         <PharmacistSidebar />
         <main className="flex-1 overflow-y-auto p-6 md:p-8">{children}</main>
       </div>
@@ -99,6 +122,7 @@ export function AppShell({
   if (requiredRole === "cashier") {
     return (
       <div className="flex min-h-screen bg-background">
+        {switchToast}
         <CashierSidebar />
         <main className="flex-1 overflow-y-auto p-6 md:p-8">{children}</main>
       </div>
@@ -109,6 +133,7 @@ export function AppShell({
   if (requiredRole === "inventory") {
     return (
       <div className="flex min-h-screen bg-background">
+        {switchToast}
         <InventorySidebar />
         <main className="flex-1 overflow-y-auto p-6 md:p-8">{children}</main>
       </div>
@@ -119,6 +144,7 @@ export function AppShell({
   if (requiredRole === "customer") {
     return (
       <div className="flex min-h-screen bg-background">
+        {switchToast}
         <CustomerSidebar />
         <main className="flex-1 overflow-y-auto p-6 md:p-8">{children}</main>
       </div>

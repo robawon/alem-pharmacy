@@ -20,6 +20,7 @@ export interface CurrentUser {
   role: Role;
   avatarUrl?: string;
   passwordChangeRequired?: boolean;
+  canSwitchAccounts?: boolean;
 }
 
 /**

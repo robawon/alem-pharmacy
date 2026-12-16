@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Image from "next/image";
 import { Camera, Loader2 } from "lucide-react";
 
@@ -16,6 +16,10 @@ export function ProfileAvatar({ src, name, size = 96, onUploaded, className = ""
   const [uploading, setUploading] = useState(false);
   const [preview, setPreview] = useState<string | undefined>(src);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    setPreview(src);
+  }, [src]);
 
   const initials = name.split(" ").map((n) => n[0]).join("").slice(0, 2);
   const isBlobUrl = preview?.startsWith("blob:");

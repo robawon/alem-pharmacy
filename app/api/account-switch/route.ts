@@ -49,8 +49,20 @@ export async function GET() {
 
   try {
     const root = await rootProfile(session.rootId);
-    if (!root || root.role === "customer") {
+    if (!root || root.role === "customer" || root.status !== "active" || !root.is_active || !root.is_verified) {
       return NextResponse.json({ success: false, message: "Account switching is unavailable." }, { status: 403 });
+    }
+
+    const authorizationCount = root.role === "admin"
+      ? 1
+      : await prisma.account_switch_authorizations.count({
+          where: { owner_staff_id: root.id },
+        });
+    if (root.role !== "admin" && authorizationCount === 0) {
+      return NextResponse.json({
+        success: false,
+        message: "Multi-role account switching is only available to administrators and authorized staff.",
+      }, { status: 403 });
     }
 
     const links = await prisma.account_switch_links.findMany({
@@ -132,6 +144,9 @@ export async function GET() {
       });
     }
 
+    const isPrimarySession = session.id === session.rootId;
+    const canLink = isPrimarySession && (root.role === "admin" || authorizationCount > 0);
+
     return NextResponse.json({
       success: true,
       data: {
@@ -143,6 +158,8 @@ export async function GET() {
           avatarUrl: session.avatarUrl,
         },
         accounts: available,
+        canLink,
+        isPrimarySession,
       },
     });
   } catch {
