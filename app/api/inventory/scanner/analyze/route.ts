@@ -99,7 +99,7 @@ export async function POST(request: Request) {
       engine: "local_fallback_required",
       fallbackRecommended: true,
       message:
-        "GEMINI_API_KEY is not configured in server secrets (Settings > Secrets or deployment env). Switching to Local Browser OCR (pdfjs-dist + tesseract.js).",
+        "GEMINI_API_KEY is not set in this server's runtime environment variables (add it in Settings > Secrets for AI Studio, or in your AletCloud/server Environment Variables). Switching to Local Browser OCR (pdfjs-dist + tesseract.js).",
     });
   }
 

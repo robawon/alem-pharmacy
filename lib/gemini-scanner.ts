@@ -1,4 +1,6 @@
 import "server-only";
+import fs from "node:fs";
+import path from "node:path";
 import { GoogleGenAI } from "@google/genai";
 import { DRUG_CATEGORIES } from "./categories";
 import type { ConfidenceLevel, DrugCategory, ScannerDocumentType } from "./types";
@@ -106,19 +108,53 @@ const EXTRACTION_SCHEMA = {
   required: ["documentType", "rows"],
 };
 
-export function getConfiguredGeminiApiKey(): string {
-  const candidates = [
-    process.env.GEMINI_API_KEY,
-    process.env.GOOGLE_API_KEY,
-    process.env.API_KEY,
-  ];
-  for (const candidate of candidates) {
-    const trimmed = candidate?.trim();
-    if (trimmed && trimmed !== "undefined" && trimmed !== "null") {
-      return trimmed;
+function cleanEnvValue(raw: string | undefined): string {
+  if (!raw) return "";
+  const stripped = raw.trim().replace(/^(['"])([\s\S]*)\1$/, "$2").trim();
+  if (!stripped || stripped === "undefined" || stripped === "null") return "";
+  return stripped;
+}
+
+const GEMINI_ENV_KEYS = [
+  "GEMINI_API_KEY",
+  "GOOGLE_API_KEY",
+  "GOOGLE_GENERATIVE_AI_API_KEY",
+  "GOOGLE_GEMINI_API_KEY",
+  "GEMINI_KEY",
+  "API_KEY",
+  "NEXT_PUBLIC_GEMINI_API_KEY",
+] as const;
+
+function readKeyFromRuntimeDotEnv(): string {
+  const cwd = process.cwd();
+  for (const filename of [".env.local", ".env.production", ".env"]) {
+    const filePath = path.join(cwd, filename);
+    try {
+      if (!fs.existsSync(filePath)) continue;
+      const content = fs.readFileSync(filePath, "utf8");
+      for (const line of content.split(/\r?\n/)) {
+        const trimmedLine = line.trim();
+        if (!trimmedLine || trimmedLine.startsWith("#")) continue;
+        const eqIdx = trimmedLine.indexOf("=");
+        if (eqIdx <= 0) continue;
+        const key = trimmedLine.slice(0, eqIdx).replace(/^export\s+/, "").trim();
+        if (!GEMINI_ENV_KEYS.includes(key as (typeof GEMINI_ENV_KEYS)[number])) continue;
+        const value = cleanEnvValue(trimmedLine.slice(eqIdx + 1));
+        if (value) return value;
+      }
+    } catch {
+      // Ignore unreadable env files
     }
   }
   return "";
+}
+
+export function getConfiguredGeminiApiKey(): string {
+  for (const key of GEMINI_ENV_KEYS) {
+    const value = cleanEnvValue(process.env[key]);
+    if (value) return value;
+  }
+  return readKeyFromRuntimeDotEnv();
 }
 
 export function isGeminiConfigured(): boolean {
