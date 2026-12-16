@@ -17,6 +17,9 @@ import type {
   StockBatch,
 } from "@/lib/types";
 
+export const dynamic = "force-dynamic";
+export const maxDuration = 60;
+
 const MAX_PAGES = 12;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const VALID_CATEGORIES = new Set<string>(DRUG_CATEGORIES.map((c) => c.value));
@@ -96,7 +99,7 @@ export async function POST(request: Request) {
       engine: "local_fallback_required",
       fallbackRecommended: true,
       message:
-        "GEMINI_API_KEY is not configured in server secrets. Switching to Local Browser OCR (pdfjs-dist + tesseract.js).",
+        "GEMINI_API_KEY is not configured in server secrets (Settings > Secrets or deployment env). Switching to Local Browser OCR (pdfjs-dist + tesseract.js).",
     });
   }
 
@@ -109,23 +112,34 @@ export async function POST(request: Request) {
     const inventory = rawInv.map(mapDbInventory);
     const catalog = rawCat.map(mapDbCatalog);
 
+    const validPages = pages
+      .map((page: any, idx: number) => ({ page, idx }))
+      .filter(({ page }: { page: any }) => Boolean(page?.imageDataUrl && typeof page.imageDataUrl === "string"));
+
+    const pageResults: Array<{ idx: number; page: any; result: Awaited<ReturnType<typeof analyzeMedicinePageWithGemini>> }> = [];
+    const CONCURRENCY = 3;
+    for (let start = 0; start < validPages.length; start += CONCURRENCY) {
+      const batch = validPages.slice(start, start + CONCURRENCY);
+      const settled = await Promise.all(
+        batch.map(async ({ page, idx }: { page: any; idx: number }) => {
+          const result = await analyzeMedicinePageWithGemini({
+            imageDataUrl: page.imageDataUrl,
+            fileName: String(page.fileName || `page-${idx + 1}`),
+            pageNumber: Number(page.pageNumber || idx + 1),
+            embeddedText: typeof page.embeddedText === "string" ? page.embeddedText : undefined,
+          });
+          return { idx, page, result };
+        })
+      );
+      pageResults.push(...settled);
+    }
+    pageResults.sort((a, b) => a.idx - b.idx);
+
     const allRows: ScannerMedicineRow[] = [];
     const pageDocTypes: ScannerDocumentType[] = [];
     const notes: string[] = [];
 
-    for (let idx = 0; idx < pages.length; idx++) {
-      const page = pages[idx];
-      if (!page?.imageDataUrl || typeof page.imageDataUrl !== "string") {
-        continue;
-      }
-
-      const result = await analyzeMedicinePageWithGemini({
-        imageDataUrl: page.imageDataUrl,
-        fileName: String(page.fileName || `page-${idx + 1}`),
-        pageNumber: Number(page.pageNumber || idx + 1),
-        embeddedText: typeof page.embeddedText === "string" ? page.embeddedText : undefined,
-      });
-
+    for (const { idx, page, result } of pageResults) {
       pageDocTypes.push(result.documentType);
       if (result.rawSummaryText) {
         notes.push(`Page ${idx + 1}: ${result.rawSummaryText}`);

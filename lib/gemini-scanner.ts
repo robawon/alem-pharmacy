@@ -106,8 +106,23 @@ const EXTRACTION_SCHEMA = {
   required: ["documentType", "rows"],
 };
 
+export function getConfiguredGeminiApiKey(): string {
+  const candidates = [
+    process.env.GEMINI_API_KEY,
+    process.env.GOOGLE_API_KEY,
+    process.env.API_KEY,
+  ];
+  for (const candidate of candidates) {
+    const trimmed = candidate?.trim();
+    if (trimmed && trimmed !== "undefined" && trimmed !== "null") {
+      return trimmed;
+    }
+  }
+  return "";
+}
+
 export function isGeminiConfigured(): boolean {
-  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+  return getConfiguredGeminiApiKey().length > 0;
 }
 
 function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } {
@@ -121,13 +136,20 @@ function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } {
   };
 }
 
+function extractCleanJsonText(rawText: string | undefined): string {
+  const trimmed = rawText?.trim() ?? "";
+  if (!trimmed) return "";
+  const fenced = trimmed.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  return fenced ? fenced[1].trim() : trimmed;
+}
+
 export async function analyzeMedicinePageWithGemini(input: {
   imageDataUrl: string;
   fileName: string;
   pageNumber: number;
   embeddedText?: string;
 }): Promise<GeminiPageExtractionResult> {
-  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  const apiKey = getConfiguredGeminiApiKey();
   if (!apiKey) {
     throw new Error("GEMINI_API_KEY_NOT_CONFIGURED");
   }
@@ -160,6 +182,9 @@ export async function analyzeMedicinePageWithGemini(input: {
         text: textPromptParts.join("\n\n"),
       },
     ],
+    generation_config: {
+      thinking_level: "low",
+    },
     response_format: {
       type: "text",
       mime_type: "application/json",
@@ -168,7 +193,7 @@ export async function analyzeMedicinePageWithGemini(input: {
     store: false,
   });
 
-  const rawJson = interaction.output_text?.trim();
+  const rawJson = extractCleanJsonText(interaction.output_text);
   if (!rawJson) {
     throw new Error("Vision OCR returned an empty response.");
   }
