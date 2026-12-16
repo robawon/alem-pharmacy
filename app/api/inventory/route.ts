@@ -21,6 +21,15 @@ export async function GET() {
         expiry_date,
         safety_threshold,
         unit_price,
+        purchase_price,
+        category,
+        generic_name,
+        brand_name,
+        strength,
+        dosage_form,
+        active_ingredient,
+        manufacturer,
+        barcode,
         quantity,
         quarantined
       FROM public.inventory
@@ -55,6 +64,15 @@ export async function POST(request: Request) {
         expiry_date: new Date(body.expiry_date),
         safety_threshold: Number(body.safety_threshold ?? 50),
         unit_price: Number(body.unit_price),
+        purchase_price: body.purchase_price !== undefined && body.purchase_price !== null ? Number(body.purchase_price) : null,
+        category: body.category ? String(body.category) : null,
+        generic_name: body.generic_name ? String(body.generic_name) : null,
+        brand_name: body.brand_name ? String(body.brand_name) : null,
+        strength: body.strength ? String(body.strength) : null,
+        dosage_form: body.dosage_form ? String(body.dosage_form) : null,
+        active_ingredient: body.active_ingredient ? String(body.active_ingredient) : null,
+        manufacturer: body.manufacturer ? String(body.manufacturer) : null,
+        barcode: body.barcode ? String(body.barcode) : null,
         quantity: Number(body.quantity),
         quarantined: Boolean(body.quarantined),
       },
@@ -109,6 +127,15 @@ export async function PATCH(request: Request) {
     if (body.expiry_date !== undefined) data.expiry_date = new Date(body.expiry_date);
     if (body.safety_threshold !== undefined) data.safety_threshold = Number(body.safety_threshold);
     if (body.unit_price !== undefined) data.unit_price = Number(body.unit_price);
+    if (body.purchase_price !== undefined) data.purchase_price = body.purchase_price === null ? null : Number(body.purchase_price);
+    if (body.category !== undefined) data.category = body.category ? String(body.category) : null;
+    if (body.generic_name !== undefined) data.generic_name = body.generic_name ? String(body.generic_name) : null;
+    if (body.brand_name !== undefined) data.brand_name = body.brand_name ? String(body.brand_name) : null;
+    if (body.strength !== undefined) data.strength = body.strength ? String(body.strength) : null;
+    if (body.dosage_form !== undefined) data.dosage_form = body.dosage_form ? String(body.dosage_form) : null;
+    if (body.active_ingredient !== undefined) data.active_ingredient = body.active_ingredient ? String(body.active_ingredient) : null;
+    if (body.manufacturer !== undefined) data.manufacturer = body.manufacturer ? String(body.manufacturer) : null;
+    if (body.barcode !== undefined) data.barcode = body.barcode ? String(body.barcode) : null;
     const batch = await prisma.inventory.update({ where: { id }, data });
     return NextResponse.json({ success: true, data: batch });
   } catch (error) {

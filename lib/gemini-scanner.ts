@@ -1,0 +1,182 @@
+import "server-only";
+import { GoogleGenAI } from "@google/genai";
+import { DRUG_CATEGORIES } from "./categories";
+import type { ConfidenceLevel, DrugCategory, ScannerDocumentType } from "./types";
+
+export interface GeminiExtractedRow {
+  rawExtractedName: string;
+  brandName?: string;
+  genericName?: string;
+  strength?: string;
+  dosageForm?: string;
+  activeIngredient?: string;
+  manufacturer?: string;
+  barcode?: string;
+  suggestedCategory?: DrugCategory | "";
+  categoryReason?: string;
+  purchasePrice?: number | null;
+  sellingPrice?: number | null;
+  totalLinePrice?: number | null;
+  quantity?: number | null;
+  batchNumber?: string;
+  expiryDate?: string;
+  overallConfidence: ConfidenceLevel;
+  fieldConfidence: {
+    name: ConfidenceLevel;
+    category: ConfidenceLevel;
+    quantity: ConfidenceLevel;
+    price: ConfidenceLevel;
+    batchNumber: ConfidenceLevel;
+    expiryDate: ConfidenceLevel;
+  };
+  notes?: string;
+}
+
+export interface GeminiPageExtractionResult {
+  documentType: ScannerDocumentType;
+  rows: GeminiExtractedRow[];
+  rawSummaryText: string;
+}
+
+const VALID_CATEGORY_VALUES = DRUG_CATEGORIES.map((c) => c.value);
+
+const SYSTEM_INSTRUCTION = `You are a clinical pharmacy inventory extraction assistant for Alem Pharmacy in Ethiopia (currency: ETB).
+Analyze the provided medicine document page (which may be a printed supplier list, handwritten sheet, supplier invoice, purchase receipt, or mixed format).
+Strict extraction rules:
+1. Extract every medicine / medical supply line item accurately.
+2. NEVER silently replace or guess over an extracted medicine name—preserve the exact written/printed drug name in rawExtractedName.
+3. Separate brandName, genericName, strength (e.g. "500mg", "250mg/5ml"), dosageForm (e.g. "Tablet", "Capsule", "Syrup", "Injection", "Cream"), activeIngredient, manufacturer, and barcode when visible.
+4. For pricing in ETB: distinguish purchasePrice (supplier unit cost), sellingPrice (retail unit price), and totalLinePrice (extended line amount). Only report numbers clearly present on the document; return null if not shown.
+5. Do NOT invent batch numbers, expiry dates, quantities, or prices that are not visible or clearly illegible—return empty string "" or null and set that field's confidence to "low".
+6. Suggest suggestedCategory strictly from one of these exact keys: ${VALID_CATEGORY_VALUES.join(", ")}, or "" if unsure. Never invent a new category.
+7. Normalize expiryDate to YYYY-MM or YYYY-MM-DD when unambiguous, otherwise preserve exact text.
+8. Classify documentType as one of: printed_list, handwritten, supplier_invoice, purchase_receipt, mixed.`;
+
+const EXTRACTION_SCHEMA = {
+  type: "object",
+  properties: {
+    documentType: {
+      type: "string",
+      enum: ["printed_list", "handwritten", "supplier_invoice", "purchase_receipt", "mixed"],
+    },
+    rawSummaryText: {
+      type: "string",
+      description: "Brief 1-sentence note on document legibility or anomalies.",
+    },
+    rows: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          rawExtractedName: { type: "string" },
+          brandName: { type: "string" },
+          genericName: { type: "string" },
+          strength: { type: "string" },
+          dosageForm: { type: "string" },
+          activeIngredient: { type: "string" },
+          manufacturer: { type: "string" },
+          barcode: { type: "string" },
+          suggestedCategory: { type: "string" },
+          categoryReason: { type: "string" },
+          purchasePrice: { type: ["number", "null"] },
+          sellingPrice: { type: ["number", "null"] },
+          totalLinePrice: { type: ["number", "null"] },
+          quantity: { type: ["integer", "null"] },
+          batchNumber: { type: "string" },
+          expiryDate: { type: "string" },
+          overallConfidence: { type: "string", enum: ["high", "medium", "low"] },
+          fieldConfidence: {
+            type: "object",
+            properties: {
+              name: { type: "string", enum: ["high", "medium", "low"] },
+              category: { type: "string", enum: ["high", "medium", "low"] },
+              quantity: { type: "string", enum: ["high", "medium", "low"] },
+              price: { type: "string", enum: ["high", "medium", "low"] },
+              batchNumber: { type: "string", enum: ["high", "medium", "low"] },
+              expiryDate: { type: "string", enum: ["high", "medium", "low"] },
+            },
+            required: ["name", "category", "quantity", "price", "batchNumber", "expiryDate"],
+          },
+          notes: { type: "string" },
+        },
+        required: ["rawExtractedName", "overallConfidence", "fieldConfidence"],
+      },
+    },
+  },
+  required: ["documentType", "rows"],
+};
+
+export function isGeminiConfigured(): boolean {
+  return Boolean(process.env.GEMINI_API_KEY && process.env.GEMINI_API_KEY.trim().length > 0);
+}
+
+function parseDataUrl(dataUrl: string): { mimeType: string; base64: string } {
+  const match = dataUrl.match(/^data:([^;]+);base64,(.+)$/);
+  if (!match) {
+    throw new Error("Invalid image data URL provided for document analysis.");
+  }
+  return {
+    mimeType: match[1] || "image/jpeg",
+    base64: match[2],
+  };
+}
+
+export async function analyzeMedicinePageWithGemini(input: {
+  imageDataUrl: string;
+  fileName: string;
+  pageNumber: number;
+  embeddedText?: string;
+}): Promise<GeminiPageExtractionResult> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error("GEMINI_API_KEY_NOT_CONFIGURED");
+  }
+
+  const ai = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { "User-Agent": "aistudio-build" } },
+  });
+
+  const { mimeType, base64 } = parseDataUrl(input.imageDataUrl);
+  const textPromptParts = [
+    `Document file: ${input.fileName} (page ${input.pageNumber}).`,
+    "Extract every medicine/product row visible on this page into structured JSON.",
+  ];
+  if (input.embeddedText) {
+    textPromptParts.push(`Embedded PDF text hint:\n${input.embeddedText.slice(0, 6000)}`);
+  }
+
+  const interaction = await ai.interactions.create({
+    model: "gemini-4-hydrogen",
+    system_instruction: SYSTEM_INSTRUCTION,
+    input: [
+      {
+        type: "image",
+        mime_type: mimeType,
+        data: base64,
+      },
+      {
+        type: "text",
+        text: textPromptParts.join("\n\n"),
+      },
+    ],
+    response_format: {
+      type: "text",
+      mime_type: "application/json",
+      schema: EXTRACTION_SCHEMA,
+    },
+    store: false,
+  });
+
+  const rawJson = interaction.output_text?.trim();
+  if (!rawJson) {
+    throw new Error("Vision OCR returned an empty response.");
+  }
+
+  const parsed = JSON.parse(rawJson) as GeminiPageExtractionResult;
+  return {
+    documentType: parsed.documentType || "unknown",
+    rawSummaryText: parsed.rawSummaryText || "",
+    rows: Array.isArray(parsed.rows) ? parsed.rows : [],
+  };
+}

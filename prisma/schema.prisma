@@ -33,9 +33,14 @@ model catalog_items {
   is_rx        Boolean  @default(false)
   unit_price   Decimal  @db.Decimal(10, 2)
   quantity     Int      @default(0)
-  in_stock     Boolean  @default(true)
-  image_url    String?
-  created_at   DateTime @default(now()) @db.Timestamptz(6)
+  in_stock          Boolean  @default(true)
+  image_url         String?
+  created_at        DateTime @default(now()) @db.Timestamptz(6)
+  purchase_price    Decimal? @db.Decimal(10, 2)
+  brand_name        String?
+  active_ingredient String?
+  manufacturer      String?
+  barcode           String?
 }
 
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
@@ -94,10 +99,20 @@ model inventory {
   safety_threshold Int      @default(50)
   unit_price       Decimal  @db.Decimal(10, 2)
   quantity         Int      @default(0)
-  quarantined      Boolean  @default(false)
-  created_at       DateTime @default(now()) @db.Timestamptz(6)
+  quarantined       Boolean  @default(false)
+  created_at        DateTime @default(now()) @db.Timestamptz(6)
+  category          String?
+  purchase_price    Decimal? @db.Decimal(10, 2)
+  generic_name      String?
+  brand_name        String?
+  strength          String?
+  dosage_form       String?
+  active_ingredient String?
+  manufacturer      String?
+  barcode           String?
 
   @@index([expiry_date])
+  @@index([barcode])
 }
 
 /// This table contains check constraints and requires additional setup for migrations. Visit https://pris.ly/d/check-constraints for more info.
@@ -168,6 +183,8 @@ model staff_profiles {
   account_switch_links_target                                    account_switch_links[]         @relation("account_switch_link_target")
   account_switch_sessions_root                                   account_switch_sessions[]      @relation("account_switch_session_root")
   account_switch_sessions_active                                 account_switch_sessions[]      @relation("account_switch_session_active")
+  scanner_import_drafts_created                                  scanner_import_drafts[]        @relation("scanner_draft_creator")
+  scanner_import_drafts_approved                                 scanner_import_drafts[]        @relation("scanner_draft_approver")
 
   @@index([status, is_verified])
 }
@@ -260,4 +277,36 @@ model account_switch_sessions {
   @@index([root_staff_id, expires_at])
   @@index([active_staff_id, expires_at])
   @@index([expires_at])
+}
+
+model scanner_import_drafts {
+  id            String          @id @default(dbgenerated("(gen_random_uuid())::text"))
+  title         String
+  document_type String          @default("unknown")
+  status        String          @default("draft_incomplete")
+  ocr_engine    String          @default("local")
+  page_count    Int             @default(1)
+  sources       Json            @default("[]")
+  items         Json            @default("[]")
+  missing_count Int             @default(0)
+  created_by    String?
+  approved_by   String?
+  created_at    DateTime        @default(now()) @db.Timestamptz(6)
+  updated_at    DateTime        @default(now()) @db.Timestamptz(6)
+  approved_at   DateTime?       @db.Timestamptz(6)
+  creator       staff_profiles? @relation("scanner_draft_creator", fields: [created_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
+  approver      staff_profiles? @relation("scanner_draft_approver", fields: [approved_by], references: [id], onDelete: SetNull, onUpdate: NoAction)
+
+  @@index([status, updated_at])
+  @@index([created_by, updated_at])
+}
+
+model scanner_commit_receipts {
+  idempotency_key String   @id
+  draft_id        String?
+  committed_by    String?
+  summary         Json     @default("{}")
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+
+  @@index([created_at])
 }

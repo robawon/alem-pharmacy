@@ -6,6 +6,8 @@ import type {
   AuditLogEntry, CatalogItem, CustomerOrder, Prescription,
   SaleRecord, StaffProfile, StockBatch, CustomerContactInfo,
   InPersonOrder, InPersonOrderStatus,
+  ScannerCommitSummary, ScannerDocumentType, ScannerDraftRecord, ScannerDraftStatus,
+  ScannerMedicineRow, ScannerSourcePage,
 } from "./types";
 
 async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -31,7 +33,16 @@ function toStockBatch(r: any): StockBatch {
   return {
     id: r.id, drugName: r.drug_name, batchNumber: r.batch_number,
     expiryDate: r.expiry_date, safetyThreshold: r.safety_threshold,
-    unitPrice: Number(r.unit_price), quantity: r.quantity, quarantined: r.quarantined,
+    unitPrice: Number(r.unit_price),
+    purchasePrice: r.purchase_price !== null && r.purchase_price !== undefined ? Number(r.purchase_price) : undefined,
+    genericName: r.generic_name ?? undefined,
+    brandName: r.brand_name ?? undefined,
+    strength: r.strength ?? undefined,
+    dosageForm: r.dosage_form ?? undefined,
+    activeIngredient: r.active_ingredient ?? undefined,
+    manufacturer: r.manufacturer ?? undefined,
+    barcode: r.barcode ?? undefined,
+    quantity: r.quantity, quarantined: r.quarantined,
     category: r.category ?? undefined,
   };
 }
@@ -59,6 +70,11 @@ function toCatalogItem(r: any): CatalogItem {
   return {
     id: r.id, drugName: r.drug_name, genericName: r.generic_name, dosage: r.dosage,
     category: r.category, isRx: r.is_rx, unitPrice: Number(r.unit_price),
+    purchasePrice: r.purchase_price !== null && r.purchase_price !== undefined ? Number(r.purchase_price) : undefined,
+    brandName: r.brand_name ?? undefined,
+    activeIngredient: r.active_ingredient ?? undefined,
+    manufacturer: r.manufacturer ?? undefined,
+    barcode: r.barcode ?? undefined,
     quantity: r.quantity, inStock: r.in_stock, imageUrl: r.image_url ?? undefined,
   };
 }
@@ -653,5 +669,95 @@ export async function uploadPrescriptionImage(
     id: upload.id as string,
     fileUrl: upload.file_url as string,
     uploadedAt: upload.uploaded_at as string,
+  };
+}
+
+// ── Smart Medicine Scanner 2.0 ──────────────────────────────────────────────
+
+export async function analyzeScannerPages(pages: ScannerSourcePage[]): Promise<{
+  engine: "gemini_hybrid" | "local_fallback_required";
+  fallbackRecommended: boolean;
+  documentType?: ScannerDocumentType;
+  notes?: string[];
+  items?: ScannerMedicineRow[];
+  message?: string;
+}> {
+  const response = await fetch("/api/inventory/scanner/analyze", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify({
+      pages: pages.map((p) => ({
+        fileName: p.fileName,
+        pageNumber: p.pageNumber,
+        imageDataUrl: p.previewDataUrl,
+        embeddedText: p.embeddedText,
+      })),
+    }),
+  });
+  const payload = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    return {
+      engine: "local_fallback_required",
+      fallbackRecommended: Boolean(payload.fallbackRecommended ?? true),
+      message: payload.message || `Vision OCR error (${response.status})`,
+    };
+  }
+  return payload;
+}
+
+export async function fetchScannerDraftsAndHistory(): Promise<{
+  drafts: ScannerDraftRecord[];
+  history: ScannerCommitSummary[];
+}> {
+  return apiRequest<{ drafts: ScannerDraftRecord[]; history: ScannerCommitSummary[] }>(
+    "/api/inventory/scanner/drafts"
+  );
+}
+
+export async function saveScannerDraft(input: {
+  id?: string;
+  title: string;
+  documentType: ScannerDocumentType;
+  status?: ScannerDraftStatus;
+  ocrEngine: "gemini_hybrid" | "local_ocr";
+  pageCount: number;
+  sources: ScannerSourcePage[];
+  items: ScannerMedicineRow[];
+}): Promise<ScannerDraftRecord> {
+  return apiRequest<ScannerDraftRecord>("/api/inventory/scanner/drafts", {
+    method: "POST",
+    body: JSON.stringify({
+      ...input,
+      sources: input.sources.map(({ previewDataUrl: _omit, ...rest }) => rest),
+    }),
+  });
+}
+
+export async function deleteScannerDraft(id: string): Promise<void> {
+  await apiRequest<any>(`/api/inventory/scanner/drafts?id=${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+export async function commitScannerImport(input: {
+  idempotencyKey: string;
+  draftId?: string;
+  items: ScannerMedicineRow[];
+  allowExpiredConfirmed?: boolean;
+}): Promise<{ alreadyCommitted: boolean; summary: ScannerCommitSummary }> {
+  const response = await fetch("/api/inventory/scanner/commit", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    cache: "no-store",
+    body: JSON.stringify(input),
+  });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok || result.success === false) {
+    throw new Error(result.message || `Commit failed: ${response.status}`);
+  }
+  return {
+    alreadyCommitted: Boolean(result.alreadyCommitted),
+    summary: result.data as ScannerCommitSummary,
   };
 }

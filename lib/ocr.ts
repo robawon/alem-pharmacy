@@ -1,27 +1,25 @@
 /**
  * lib/ocr.ts
- * OCR & Intelligent Text Parsing for Medicine List Review & Import
+ * Multi-Document OCR & Structured Medicine Parsing for Smart Medicine Scanner 2.0
  */
-import { CATEGORIES } from "@/components/ui/CategorySelect";
-import { DrugCategory } from "./types";
+import { DRUG_CATEGORIES } from "./categories";
+import {
+  evaluateScannerRow,
+  getCategoryLabel,
+  normalizeAndValidateExpiry,
+  resolveUnitPurchasePrice,
+  suggestCategoryForMedicine,
+} from "./scanner-matching";
+import type {
+  CatalogItem,
+  ConfidenceLevel,
+  DrugCategory,
+  ScannerDocumentType,
+  ScannerMedicineRow,
+  StockBatch,
+} from "./types";
 
-export interface ExtractedMedicine {
-  tempId: string;
-  category: DrugCategory;
-  categoryLabel: string;
-  drugName: string;
-  batchNumber: string;
-  expiryDate: string; // YYYY-MM or YYYY-MM-DD
-  quantity: number | "";
-  unitPrice: number | "";
-  needsReview: boolean;
-  reviewReasons: string[];
-  isExisting: boolean;
-  existingBatchId?: string;
-  existingOldQty?: number;
-  existingOldPrice?: number;
-  userDecision?: "update" | "new_batch" | "skip";
-}
+export type { ScannerMedicineRow as ExtractedMedicine };
 
 export interface ImportHistoryRecord {
   id: string;
@@ -35,21 +33,18 @@ export interface ImportHistoryRecord {
   details?: { name: string; action: string; status: string; reason?: string }[];
 }
 
-/**
- * Category heading matcher helper
- */
 function matchCategoryHeader(line: string): { category: DrugCategory; label: string } | null {
   const norm = line.trim().toUpperCase().replace(/[^A-Z0-9\s]/g, "");
-  if (!norm) return null;
+  if (!norm || norm.length > 48) return null;
+  // Ignore lines that clearly have numbers/prices/quantities (medicine rows, not headers)
+  if (/\d{2,}/.test(norm) || /(?:ETB|QTY|BATCH|EXP|LOT)/.test(norm)) return null;
 
-  for (const cat of CATEGORIES) {
+  for (const cat of DRUG_CATEGORIES) {
     const catLabelUpper = cat.label.toUpperCase();
     const catValUpper = cat.value.toUpperCase().replace(/_/g, " ");
-
     if (norm === catLabelUpper || norm === catValUpper) {
       return { category: cat.value, label: cat.label };
     }
-    // Check partial key words
     if (cat.value === "anti_biotic" && (norm.includes("ANTIBIOTIC") || norm.includes("ANTI BIOTIC"))) {
       return { category: cat.value, label: cat.label };
     }
@@ -93,179 +88,247 @@ function matchCategoryHeader(line: string): { category: DrugCategory; label: str
       return { category: cat.value, label: cat.label };
     }
   }
-
   return null;
 }
 
-/**
- * Standardize Expiry Date Format to YYYY-MM or YYYY-MM-DD
- */
+export function detectDocumentTypeFromText(rawText: string): ScannerDocumentType {
+  const upper = rawText.toUpperCase();
+  const hasInvoiceMarkers =
+    /(?:INVOICE|SUPPLIER|TIN|VAT|SUBTOTAL|PROFORMA|BILL TO|UNIT PRICE|LINE TOTAL)/.test(upper);
+  const hasReceiptMarkers =
+    /(?:RECEIPT|CASH SALE|PAID|CHANGE DUE|POS|THANK YOU|TERMINAL)/.test(upper);
+  const hasHandwrittenMarkers =
+    rawText.split(/\r?\n/).filter((l) => l.trim().length > 0 && l.trim().length < 25).length > 4 &&
+    !hasInvoiceMarkers &&
+    !hasReceiptMarkers;
+
+  if (hasInvoiceMarkers && hasReceiptMarkers) return "mixed";
+  if (hasInvoiceMarkers) return "supplier_invoice";
+  if (hasReceiptMarkers) return "purchase_receipt";
+  if (hasHandwrittenMarkers) return "handwritten";
+  if (rawText.trim().length > 0) return "printed_list";
+  return "unknown";
+}
+
+function extractStrengthAndForm(nameText: string): {
+  strength: string;
+  dosageForm: string;
+} {
+  const strengthMatch = nameText.match(
+    /\b(\d+(?:\.\d+)?\s*(?:mg|mcg|g|ml|l|iu|%|mg\/5ml|mg\/ml)(?:\/\d+(?:\.\d+)?\s*(?:mg|ml))?)\b/i
+  );
+  const formMatch = nameText.match(
+    /\b(tablets?|tabs?|capsules?|caps?|syrup|suspension|susp\.?|injection|inj\.?|ampoule|vial|cream|ointment|gel|drops?|spray|inhaler|powder|sachet|suppository|solution|soln)\b/i
+  );
+  return {
+    strength: strengthMatch ? strengthMatch[1].replace(/\s+/g, "") : "",
+    dosageForm: formMatch ? formMatch[1] : "",
+  };
+}
 
 export function normalizeExpiryDate(raw: string): { date: string; valid: boolean } {
-  const cleaned = raw.trim();
-  if (!cleaned) return { date: "", valid: false };
-
-  // YYYY-MM-DD
-  if (/^\d{4}-\d{2}-\d{2}$/.test(cleaned)) return { date: cleaned, valid: true };
-  // YYYY-MM
-  if (/^\d{4}-\d{2}$/.test(cleaned)) return { date: cleaned, valid: true };
-
-  // MM/YYYY or MM-YYYY
-  let m = cleaned.match(/^(\d{1,2})[\/\-](\d{4})$/);
-  if (m) {
-    const month = m[1].padStart(2, "0");
-    const year = m[2];
-    if (Number(month) >= 1 && Number(month) <= 12) {
-      return { date: `${year}-${month}`, valid: true };
-    }
-  }
-
-  // DD/MM/YYYY or DD-MM-YYYY
-  m = cleaned.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
-  if (m) {
-    const day = m[1].padStart(2, "0");
-    const month = m[2].padStart(2, "0");
-    const year = m[3];
-    if (Number(month) >= 1 && Number(month) <= 12) {
-      return { date: `${year}-${month}-${day}`, valid: true };
-    }
-  }
-
-  // MM/YY or MM-YY
-  m = cleaned.match(/^(\d{1,2})[\/\-](\d{2})$/);
-  if (m) {
-    const month = m[1].padStart(2, "0");
-    const year = "20" + m[2];
-    if (Number(month) >= 1 && Number(month) <= 12) {
-      return { date: `${year}-${month}`, valid: true };
-    }
-  }
-
-  return { date: cleaned, valid: false };
+  const res = normalizeAndValidateExpiry(raw);
+  return { date: res.date, valid: res.valid };
 }
 
 /**
- * Parse raw extracted OCR text into structured ExtractedMedicine array
+ * Local OCR / PDF text parser supporting printed lists, invoices, and multi-line records.
  */
-export function parseOCRText(text: string): ExtractedMedicine[] {
+export function parseOCRText(
+  text: string,
+  options?: {
+    inventory?: StockBatch[];
+    catalog?: CatalogItem[];
+    sourcePageIndex?: number;
+    sourceLabel?: string;
+    baseConfidence?: ConfidenceLevel;
+  }
+): { documentType: ScannerDocumentType; items: ScannerMedicineRow[] } {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const items: ExtractedMedicine[] = [];
+  const items: ScannerMedicineRow[] = [];
+  const docType = detectDocumentTypeFromText(text);
+  const inventory = options?.inventory ?? [];
+  const catalog = options?.catalog ?? [];
+  const pageIdx = options?.sourcePageIndex ?? 0;
 
-  let currentCategory: DrugCategory = "anti_biotic";
-  let currentCategoryLabel = "Anti Biotic";
-
+  let currentCategory: DrugCategory | "" = "";
   let i = 0;
   let counter = 1;
+
+  const noiseHeaderRegex =
+    /^(?:item|description|medicine(?:\s+list)?|product|qty|quantity|batch|exp|expiry|price|unit price|total|amount|tin|vat|subtotal|grand total|supplier\s+invoice|purchase\s+receipt|delivery\s+note|proforma|invoice(?:\s+no)?|receipt(?:\s+no)?|date|page\s+\d+|#+|sl\.?\s*no)/i;
 
   while (i < lines.length) {
     const line = lines[i];
 
-    // Check if line is a Category Header
     const matchedCat = matchCategoryHeader(line);
     if (matchedCat) {
       currentCategory = matchedCat.category;
-      currentCategoryLabel = matchedCat.label;
       i++;
       continue;
     }
 
-    // Skip short noise or dividers
-    if (line.length < 2 || /^[\=\-\_\*]+$/.test(line)) {
+    if (
+      line.length < 3 ||
+      /^[\=\-\_\*\.\|]+$/.test(line) ||
+      (noiseHeaderRegex.test(line) && !/\d{2,}/.test(line) && line.length < 60)
+    ) {
       i++;
       continue;
     }
 
-    // Check if this line is part of a medicine record block or a single-line record
-    // Let's parse multi-line or single-line
-    let name = line;
+    let workingLine = line.replace(/^\d+[\.\)]\s+/, "").trim();
     let batch = "";
     let expiry = "";
     let qty: number | "" = "";
-    let price: number | "" = "";
+    let purchasePrice: number | "" = "";
+    let sellingPrice: number | "" = "";
+    let totalLinePrice: number | "" = "";
+    let manufacturer = "";
+    let barcode = "";
 
-    // Extract inline attributes if present on line (e.g. "Amoxicillin 500mg Batch: AB123 Exp: 2028-06 Qty: 50 Price: 25")
-    const batchMatch = line.match(/(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*([a-z0-9\-]+)/i);
-    const expMatch = line.match(/(?:expiry|exp|exp\.?|exp\s*date)[\:\s]*([0-9\/\-]+)/i);
-    const qtyMatch = line.match(/(?:qty|quantity|stock|units)[\:\s]*(\d+)/i);
-    const priceMatch = line.match(/(?:price|unit\s*price|cost|etb|\$)[\:\s]*([\d\.]+)/i);
+    const batchMatch = workingLine.match(/(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*([a-z0-9\-\/]+)/i);
+    const expMatch = workingLine.match(/(?:expiry|exp\.?\s*date|exp\.?)[\:\s]*([a-z0-9\/\-]+)/i);
+    const qtyMatch = workingLine.match(/(?:qty|quantity|stock|units|pcs|packs?)[\:\s]*(\d+)/i);
+    const buyPriceMatch = workingLine.match(/(?:buy|cost|purchase(?:\s*price)?|unit\s*cost|rate)[\:\s]*(?:etb|birr)?\s*([\d,]+(?:\.\d{1,2})?)/i);
+    const sellPriceMatch = workingLine.match(/(?:sell(?:ing)?(?:\s*price)?|unit\s*price|retail|price|etb|birr)[\:\s]*([\d,]+(?:\.\d{1,2})?)/i);
+    const totalMatch = workingLine.match(/(?:total|line\s*total|amount|ext\.?\s*price)[\:\s]*(?:etb|birr)?\s*([\d,]+(?:\.\d{1,2})?)/i);
+    const barcodeMatch = workingLine.match(/(?:barcode|ean|upc|sku)[\:\s]*([0-9]{6,14})/i);
+    const mfgMatch = workingLine.match(/(?:mfg|mfr|manufacturer|brand\s*by)[\:\s]*([a-z0-9\s\.\-&]+)/i);
 
-    if (batchMatch || expMatch || qtyMatch || priceMatch) {
-      if (batchMatch) batch = batchMatch[1].trim();
-      if (expMatch) expiry = expMatch[1].trim();
-      if (qtyMatch) qty = parseInt(qtyMatch[1], 10);
-      if (priceMatch) price = parseFloat(priceMatch[1]);
+    if (batchMatch) batch = batchMatch[1].trim();
+    if (expMatch) expiry = expMatch[1].trim();
+    if (qtyMatch) qty = parseInt(qtyMatch[1], 10);
+    if (buyPriceMatch) purchasePrice = parseFloat(buyPriceMatch[1].replace(/,/g, ""));
+    if (sellPriceMatch) sellingPrice = parseFloat(sellPriceMatch[1].replace(/,/g, ""));
+    if (totalMatch) totalLinePrice = parseFloat(totalMatch[1].replace(/,/g, ""));
+    if (barcodeMatch) barcode = barcodeMatch[1].trim();
+    if (mfgMatch) manufacturer = mfgMatch[1].trim();
 
-      // Remove the matched metadata parts from medicine name string
-      name = line
-        .replace(/(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*[a-z0-9\-]+/gi, "")
-        .replace(/(?:expiry|exp|exp\.?|exp\s*date)[\:\s]*[0-9\/\-]+/gi, "")
-        .replace(/(?:qty|quantity|stock|units)[\:\s]*\d+/gi, "")
-        .replace(/(?:price|unit\s*price|cost|etb|\$)[\:\s]*[\d\.]+/gi, "")
+    // Also try pipe/tab-delimited supplier invoice columns:
+    // e.g. "Amoxicillin 500mg Caps | B1234 | 2027-08 | 100 | 12.50 | 18.00"
+    const cols = workingLine.split(/\s*\|\s*|\t+| {3,}/).map((c) => c.trim()).filter(Boolean);
+    if (cols.length >= 3 && !batchMatch && !qtyMatch) {
+      workingLine = cols[0];
+      const numericCols: number[] = [];
+      for (let cIdx = 1; cIdx < cols.length; cIdx++) {
+        const col = cols[cIdx];
+        const maybeExp = normalizeAndValidateExpiry(col);
+        if (!expiry && maybeExp.valid) {
+          expiry = maybeExp.date;
+        } else if (!batch && /^[A-Za-z]{1,6}[0-9\-\/]{2,}$/.test(col)) {
+          batch = col;
+        } else if (/^\d{8,14}$/.test(col) && !barcode) {
+          barcode = col;
+        } else if (/^[\d,]+(?:\.\d{1,2})?$/.test(col.replace(/(?:etb|birr)/gi, "").trim())) {
+          const val = parseFloat(col.replace(/[^\d.]/g, ""));
+          if (!Number.isNaN(val)) numericCols.push(val);
+        }
+      }
+      if (numericCols.length > 0 && qty === "" && Number.isInteger(numericCols[0])) {
+        qty = numericCols.shift()!;
+      }
+      if (numericCols.length === 1 && purchasePrice === "" && sellingPrice === "") {
+        purchasePrice = numericCols[0];
+      } else if (numericCols.length >= 2) {
+        if (purchasePrice === "") purchasePrice = numericCols[0];
+        if (sellingPrice === "") sellingPrice = numericCols[1];
+      }
+    } else {
+      workingLine = workingLine
+        .replace(/(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*[a-z0-9\-\/]+/gi, "")
+        .replace(/(?:expiry|exp\.?\s*date|exp\.?)[\:\s]*[a-z0-9\/\-]+/gi, "")
+        .replace(/(?:qty|quantity|stock|units|pcs|packs?)[\:\s]*\d+/gi, "")
+        .replace(/(?:buy|cost|purchase(?:\s*price)?|unit\s*cost|rate)[\:\s]*(?:etb|birr)?\s*[\d,]+(?:\.\d{1,2})?/gi, "")
+        .replace(/(?:sell(?:ing)?(?:\s*price)?|unit\s*price|retail|price|etb|birr)[\:\s]*[\d,]+(?:\.\d{1,2})?/gi, "")
+        .replace(/(?:total|line\s*total|amount|ext\.?\s*price)[\:\s]*(?:etb|birr)?\s*[\d,]+(?:\.\d{1,2})?/gi, "")
+        .replace(/(?:barcode|ean|upc|sku)[\:\s]*[0-9]{6,14}/gi, "")
+        .replace(/(?:mfg|mfr|manufacturer|brand\s*by)[\:\s]*[a-z0-9\s\.\-&]+/gi, "")
+        .replace(/^[\-\s\|,]+|[\-\s\|,]+$/g, "")
         .trim();
     }
 
-    // Peek ahead up to 4 lines for key-value pairs if not all found
+    // Peek ahead up to 5 lines for multi-line key-value metadata
     let peekOffset = 1;
-    while (i + peekOffset < lines.length && peekOffset <= 4) {
+    while (i + peekOffset < lines.length && peekOffset <= 5) {
       const nextLine = lines[i + peekOffset];
       if (matchCategoryHeader(nextLine)) break;
 
-      const nBatch = nextLine.match(/^(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*([a-z0-9\-]+)$/i);
-      const nExp = nextLine.match(/^(?:expiry|exp|exp\.?|exp\s*date)[\:\s]*([0-9\/\-]+)$/i);
+      const nBatch = nextLine.match(/^(?:batch|b\/n|b\.n|lot|lot\s*no|b#)[\:\#\s]*([a-z0-9\-\/]+)$/i);
+      const nExp = nextLine.match(/^(?:expiry|exp\.?\s*date|exp\.?)[\:\s]*([a-z0-9\/\-]+)$/i);
       const nQty = nextLine.match(/^(?:qty|quantity|stock|units)[\:\s]*(\d+)$/i);
-      const nPrice = nextLine.match(/^(?:price|unit\s*price|cost|etb|\$)[\:\s]*([\d\.]+)$/i);
+      const nBuy = nextLine.match(/^(?:buy|cost|purchase(?:\s*price)?)[\:\s]*(?:etb|birr)?\s*([\d,]+(?:\.\d{1,2})?)$/i);
+      const nSell = nextLine.match(/^(?:sell(?:ing)?(?:\s*price)?|unit\s*price|price|etb)[\:\s]*([\d,]+(?:\.\d{1,2})?)$/i);
 
-      if (nBatch && !batch) {
-        batch = nBatch[1].trim();
-        peekOffset++;
-        continue;
-      }
-      if (nExp && !expiry) {
-        expiry = nExp[1].trim();
-        peekOffset++;
-        continue;
-      }
-      if (nQty && qty === "") {
-        qty = parseInt(nQty[1], 10);
-        peekOffset++;
-        continue;
-      }
-      if (nPrice && price === "") {
-        price = parseFloat(nPrice[1]);
-        peekOffset++;
-        continue;
-      }
-
+      if (nBatch && !batch) { batch = nBatch[1].trim(); peekOffset++; continue; }
+      if (nExp && !expiry) { expiry = nExp[1].trim(); peekOffset++; continue; }
+      if (nQty && qty === "") { qty = parseInt(nQty[1], 10); peekOffset++; continue; }
+      if (nBuy && purchasePrice === "") { purchasePrice = parseFloat(nBuy[1].replace(/,/g, "")); peekOffset++; continue; }
+      if (nSell && sellingPrice === "") { sellingPrice = parseFloat(nSell[1].replace(/,/g, "")); peekOffset++; continue; }
       break;
     }
 
-    // Normalize Expiry
-    const normalizedExp = normalizeExpiryDate(expiry);
+    const rawName = workingLine || line;
+    const { strength, dosageForm } = extractStrengthAndForm(rawName);
+    const resolvedBuy = resolveUnitPurchasePrice(purchasePrice, totalLinePrice, qty);
 
-    // Review flag detection
-    const reviewReasons: string[] = [];
-    if (!name.trim()) reviewReasons.push("Missing medicine name");
-    if (!batch) reviewReasons.push("Batch number missing / needs review");
-    if (!expiry || !normalizedExp.valid) reviewReasons.push("Expiry date format uncertain");
-    if (qty === "" || isNaN(Number(qty))) reviewReasons.push("Quantity missing / needs review");
-    if (price === "" || isNaN(Number(price))) reviewReasons.push("Unit price missing / needs review");
+    const catSuggestion = suggestCategoryForMedicine(
+      {
+        drugName: rawName,
+        dosageForm,
+        currentCategory: currentCategory,
+      },
+      inventory,
+      catalog
+    );
 
-    items.push({
-      tempId: `import-${Date.now()}-${counter++}`,
-      category: currentCategory,
-      categoryLabel: currentCategoryLabel,
-      drugName: name.trim() || line,
-      batchNumber: batch,
-      expiryDate: normalizedExp.date || expiry,
+    const baseConf: ConfidenceLevel = options?.baseConfidence ?? (docType === "handwritten" ? "low" : "medium");
+
+    const draftRow: ScannerMedicineRow = {
+      tempId: `scan-${Date.now()}-${pageIdx}-${counter++}`,
+      sourcePageIndex: pageIdx,
+      sourceLabel: options?.sourceLabel,
+      rawExtractedName: rawName,
+      drugName: rawName,
+      brandName: "",
+      genericName: "",
+      strength,
+      dosageForm,
+      activeIngredient: "",
+      manufacturer,
+      barcode,
+      category: catSuggestion.category,
+      categoryLabel: getCategoryLabel(catSuggestion.category),
+      suggestedCategory: catSuggestion.category || undefined,
+      categorySuggestionReason: catSuggestion.reason,
+      purchasePrice: resolvedBuy.purchasePrice,
+      sellingPrice,
+      totalLinePrice,
+      unitPriceCalculated: resolvedBuy.calculated,
       quantity: qty,
-      unitPrice: price,
-      needsReview: reviewReasons.length > 0,
-      reviewReasons,
-      isExisting: false,
-    });
+      batchNumber: batch,
+      expiryDate: expiry,
+      safetyThreshold: 10,
+      overallConfidence: baseConf,
+      fieldConfidence: {
+        name: rawName.length >= 3 ? baseConf : "low",
+        category: catSuggestion.confidence,
+        quantity: qty !== "" ? "high" : "low",
+        price: sellingPrice !== "" || resolvedBuy.purchasePrice !== "" ? "medium" : "low",
+        batchNumber: batch ? "medium" : "low",
+        expiryDate: expiry ? "medium" : "low",
+      },
+      missingFields: [],
+      warnings: [],
+      needsReview: false,
+      reviewReasons: [],
+      action: "create_new",
+      candidateMatches: [],
+    };
 
+    items.push(evaluateScannerRow(draftRow, inventory, catalog));
     i += peekOffset;
   }
 
-  return items;
+  return { documentType: docType, items };
 }

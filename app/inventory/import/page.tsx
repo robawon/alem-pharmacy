@@ -1,26 +1,77 @@
 "use client";
 
-import { useState, useRef, useMemo } from "react";
-import { AppShell } from "@/components/layout/AppShell";
-import { Card, CardContent, CardHeader, CardTitle, CardDescription } from "@/components/ui/card";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
-import { Badge } from "@/components/ui/badge";
-import { CategorySelect } from "@/components/ui/CategorySelect";
-import { useStore } from "@/lib/store";
-import { parseOCRText, ExtractedMedicine, normalizeExpiryDate, ImportHistoryRecord } from "@/lib/ocr";
-import { DrugCategory } from "@/lib/types";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import Link from "next/link";
 import { createWorker } from "tesseract.js";
 import {
-  Camera, Upload, FileText, CheckCircle2, AlertTriangle, ArrowLeft,
-  RotateCcw, Sparkles, Plus, Copy, Trash2, Edit3, Save, ShieldAlert,
-  Clock, PackageCheck, History, ArrowRight, Loader2, Info
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Camera,
+  CheckCircle2,
+  FileEdit,
+  FileText,
+  History,
+  Info,
+  Loader2,
+  PackageCheck,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Sparkles,
+  Trash2,
+  Upload,
 } from "lucide-react";
-import Link from "next/link";
+import { AppShell } from "@/components/layout/AppShell";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { Input } from "@/components/ui/input";
 import { Logo } from "@/components/ui/Logo";
+import { ScannerDraftsPanel } from "@/components/inventory/scanner/ScannerDraftsPanel";
+import { ScannerReviewTable } from "@/components/inventory/scanner/ScannerReviewTable";
+import {
+  analyzeScannerPages,
+  commitScannerImport,
+  deleteScannerDraft,
+  fetchScannerDraftsAndHistory,
+  saveScannerDraft,
+} from "@/lib/db";
+import { parseOCRText } from "@/lib/ocr";
+import { processUploadedFileToPages } from "@/lib/pdf-client";
+import {
+  evaluateScannerRow,
+  getCategoryLabel,
+  normalizeAndValidateExpiry,
+} from "@/lib/scanner-matching";
+import { useStore } from "@/lib/store";
+import type {
+  ScannerCommitSummary,
+  ScannerDocumentType,
+  ScannerDraftRecord,
+  ScannerMedicineRow,
+  ScannerSourcePage,
+} from "@/lib/types";
 
 type ImportStep = "upload" | "preview" | "processing" | "review" | "approval" | "summary";
+
+function docTypeLabel(docType: ScannerDocumentType): string {
+  switch (docType) {
+    case "printed_list":
+      return "Printed Medicine List";
+    case "handwritten":
+      return "Handwritten List";
+    case "supplier_invoice":
+      return "Supplier Invoice";
+    case "purchase_receipt":
+      return "Purchase Receipt";
+    case "mixed":
+      return "Mixed Document Formats";
+    default:
+      return "Auto-Detect Pending";
+  }
+}
 
 export default function MedicineImportPage() {
   return (
@@ -31,57 +82,98 @@ export default function MedicineImportPage() {
 }
 
 function MedicineImportContent() {
-  const { inventory, catalog, addCatalogItem, updateMedicine, currentUser } = useStore();
+  const { inventory, catalog, refreshDashboardData } = useStore();
 
-  // Workflow steps: upload -> preview -> processing -> review -> approval -> summary
+  const [activeTab, setActiveTab] = useState<"import" | "drafts" | "history">("import");
   const [step, setStep] = useState<ImportStep>("upload");
+  const [banner, setBanner] = useState<{ type: "error" | "warning" | "info" | "success"; text: string } | null>(null);
 
-  // File & Camera state
-  const [selectedImage, setSelectedImage] = useState<string | null>(null);
-  const [fileName, setFileName] = useState<string>("");
-  const [cameraActive, setCameraActive] = useState<boolean>(false);
+  // Multi-file / multi-page queue
+  const [pages, setPages] = useState<ScannerSourcePage[]>([]);
+  const [scanTitle, setScanTitle] = useState<string>("");
+  const [ocrMode, setOcrMode] = useState<"hybrid" | "local">("hybrid");
+  const [usedEngine, setUsedEngine] = useState<"gemini_hybrid" | "local_ocr">("gemini_hybrid");
+  const [detectedDocType, setDetectedDocType] = useState<ScannerDocumentType>("unknown");
+
+  // Camera
+  const [cameraActive, setCameraActive] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  // OCR Processing state
-  const [ocrProgress, setOcrProgress] = useState<number>(0);
-  const [ocrStatusText, setOcrStatusText] = useState<string>("");
-  const [extractedText, setExtractedText] = useState<string>("");
+  // Processing state
+  const [ocrProgress, setOcrProgress] = useState(0);
+  const [ocrStatusText, setOcrStatusText] = useState("");
 
-  // Extracted items list
-  const [extractedItems, setExtractedItems] = useState<ExtractedMedicine[]>([]);
+  // Extracted rows & draft/commit state
+  const [extractedItems, setExtractedItems] = useState<ScannerMedicineRow[]>([]);
+  const [activeDraftId, setActiveDraftId] = useState<string | undefined>(undefined);
+  const [savingDraft, setSavingDraft] = useState(false);
+  const [committing, setCommitting] = useState(false);
+  const [allowExpiredConfirmed, setAllowExpiredConfirmed] = useState(false);
+  const [commitIdempotencyKey, setCommitIdempotencyKey] = useState<string>("");
+  const [summaryData, setSummaryData] = useState<ScannerCommitSummary | null>(null);
 
-  // Editing state for table rows
-  const [editingId, setEditingId] = useState<string | null>(null);
+  // Persisted drafts & history
+  const [drafts, setDrafts] = useState<ScannerDraftRecord[]>([]);
+  const [history, setHistory] = useState<ScannerCommitSummary[]>([]);
+  const [loadingDrafts, setLoadingDrafts] = useState(false);
 
-  // Import History & Summary state
-  const [summaryData, setSummaryData] = useState<{
-    added: number;
-    updated: number;
-    skipped: number;
-    failed: number;
-    details: { name: string; action: string; status: string; reason?: string }[];
-  } | null>(null);
+  const loadDraftsAndHistory = useCallback(async () => {
+    setLoadingDrafts(true);
+    try {
+      const res = await fetchScannerDraftsAndHistory();
+      setDrafts(res.drafts);
+      setHistory(res.history);
+    } catch (err: any) {
+      console.error("Failed to fetch scanner drafts/history:", err);
+    } finally {
+      setLoadingDrafts(false);
+    }
+  }, []);
 
-  const [importHistory, setImportHistory] = useState<ImportHistoryRecord[]>([]);
-  const [activeTab, setActiveTab] = useState<"import" | "history">("import");
+  useEffect(() => {
+    void loadDraftsAndHistory();
+  }, [loadDraftsAndHistory]);
 
-  // ── 1. CAMERA & FILE INPUT HANDLERS ──────────────────────────────────────
-
-  const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setFileName(file.name);
-    const reader = new FileReader();
-    reader.onload = (event) => {
-      setSelectedImage(event.target?.result as string);
-      setStep("preview");
+  useEffect(() => {
+    return () => {
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((t) => t.stop());
+      }
     };
-    reader.readAsDataURL(file);
+  }, []);
+
+  // ── 1. MULTI-FILE, PDF & CAMERA HANDLERS ─────────────────────────────────
+
+  const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    if (files.length === 0) return;
+    setBanner(null);
+
+    try {
+      const collected: ScannerSourcePage[] = [];
+      for (const file of files) {
+        const filePages = await processUploadedFileToPages(file);
+        collected.push(...filePages);
+      }
+      setPages((prev) => [...prev, ...collected]);
+      if (!scanTitle) {
+        setScanTitle(files[0].name.replace(/\.[^.]+$/, ""));
+      }
+      setStep("preview");
+    } catch (err: any) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to read selected document(s).",
+      });
+    } finally {
+      e.target.value = "";
+    }
   };
 
   const startCamera = async () => {
+    setBanner(null);
     try {
       setCameraActive(true);
       const stream = await navigator.mediaDevices.getUserMedia({
@@ -93,7 +185,10 @@ function MedicineImportContent() {
       }
     } catch (err) {
       console.error("Camera access error:", err);
-      alert("Could not access camera. Please check camera permissions or upload an image file instead.");
+      setBanner({
+        type: "error",
+        text: "Could not access camera. Check browser permissions or upload images/PDFs instead.",
+      });
       setCameraActive(false);
     }
   };
@@ -106,10 +201,19 @@ function MedicineImportContent() {
     const ctx = canvas.getContext("2d");
     if (ctx) {
       ctx.drawImage(videoRef.current, 0, 0, canvas.width, canvas.height);
-      const dataUrl = canvas.toDataURL("image/jpeg");
-      setSelectedImage(dataUrl);
-      setFileName(`camera-capture-${Date.now()}.jpg`);
-      stopCamera();
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.92);
+      const newPage: ScannerSourcePage = {
+        id: `cam-${Date.now()}-${pages.length + 1}`,
+        fileName: `camera-page-${pages.length + 1}.jpg`,
+        mimeType: "image/jpeg",
+        pageNumber: pages.length + 1,
+        sourceKind: "camera",
+        previewDataUrl: dataUrl,
+      };
+      setPages((prev) => [...prev, newPage]);
+      if (!scanTitle) {
+        setScanTitle(`Camera Scan (${new Date().toLocaleDateString()})`);
+      }
       setStep("preview");
     }
   };
@@ -122,247 +226,372 @@ function MedicineImportContent() {
     setCameraActive(false);
   };
 
-  const handleResetImage = () => {
+  const removePage = (id: string) => {
+    setPages((prev) => {
+      const next = prev.filter((p) => p.id !== id);
+      if (next.length === 0) setStep("upload");
+      return next;
+    });
+  };
+
+  const handleResetScan = () => {
     stopCamera();
-    setSelectedImage(null);
-    setFileName("");
+    setPages([]);
+    setScanTitle("");
+    setExtractedItems([]);
+    setActiveDraftId(undefined);
+    setDetectedDocType("unknown");
+    setAllowExpiredConfirmed(false);
+    setCommitIdempotencyKey("");
+    setBanner(null);
     setStep("upload");
   };
 
-  // ── 2. OCR EXTRACTION & PARSING ──────────────────────────────────────────
+  // ── 2. HYBRID VISION AI + LOCAL OCR EXECUTION ────────────────────────────
 
-  const runOCR = async () => {
-    if (!selectedImage) return;
-    setStep("processing");
-    setOcrProgress(10);
-    setOcrStatusText("Initializing OCR Engine...");
+  const runLocalBrowserOCR = async (targetPages: ScannerSourcePage[]) => {
+    setOcrStatusText("Running Local OCR (pdfjs-dist + Tesseract) across pages...");
+    const worker = await createWorker("eng");
+    const combinedItems: ScannerMedicineRow[] = [];
+    const docTypes: ScannerDocumentType[] = [];
 
     try {
-      const worker = await createWorker("eng");
-      setOcrProgress(30);
-      setOcrStatusText("Analyzing image & extracting text...");
+      for (let i = 0; i < targetPages.length; i++) {
+        const page = targetPages[i];
+        setOcrProgress(Math.round(25 + ((i + 0.5) / targetPages.length) * 65));
+        setOcrStatusText(`Scanning page ${i + 1} of ${targetPages.length}: ${page.fileName}...`);
 
-      const ret = await worker.recognize(selectedImage);
-      setOcrProgress(80);
-      setOcrStatusText("Parsing medicine list structure...");
+        let rawText = page.embeddedText?.trim() || "";
+        if (rawText.length < 40 && page.previewDataUrl) {
+          const ret = await worker.recognize(page.previewDataUrl);
+          rawText = [rawText, ret.data.text].filter(Boolean).join("\n");
+        }
 
-      const rawText = ret.data.text;
-      setExtractedText(rawText);
+        const parsed = parseOCRText(rawText, {
+          inventory,
+          catalog,
+          sourcePageIndex: i,
+          sourceLabel: `${page.fileName} (p.${page.pageNumber})`,
+        });
 
+        docTypes.push(parsed.documentType);
+        combinedItems.push(...parsed.items);
+      }
+    } finally {
       await worker.terminate();
+    }
+
+    const distinct = Array.from(new Set(docTypes.filter((d) => d !== "unknown")));
+    const finalDocType: ScannerDocumentType =
+      distinct.length === 0 ? "unknown" : distinct.length === 1 ? distinct[0] : "mixed";
+
+    return { documentType: finalDocType, items: combinedItems };
+  };
+
+  const runScan = async () => {
+    if (pages.length === 0) return;
+    stopCamera();
+    setBanner(null);
+    setStep("processing");
+    setOcrProgress(12);
+    setCommitIdempotencyKey("");
+
+    try {
+      if (ocrMode === "hybrid") {
+        setOcrStatusText(`Analyzing ${pages.length} page(s) with Hybrid Vision AI...`);
+        setOcrProgress(35);
+        const aiResult = await analyzeScannerPages(pages);
+
+        if (aiResult.engine === "gemini_hybrid" && Array.isArray(aiResult.items)) {
+          setOcrProgress(100);
+          setUsedEngine("gemini_hybrid");
+          setDetectedDocType(aiResult.documentType || "unknown");
+          setExtractedItems(aiResult.items);
+          setStep("review");
+          return;
+        }
+
+        // Transparently fall back to local OCR when GEMINI_API_KEY isn't set or Vision AI fails
+        if (aiResult.message) {
+          setBanner({ type: "info", text: aiResult.message });
+        }
+      }
+
+      const localRes = await runLocalBrowserOCR(pages);
       setOcrProgress(100);
-
-      // Parse structured items
-      const parsed = parseOCRText(rawText);
-
-      // Match against existing inventory / catalog batches
-      const crossChecked = parsed.map((item) => crossCheckWithInventory(item));
-
-      setExtractedItems(crossChecked);
+      setUsedEngine("local_ocr");
+      setDetectedDocType(localRes.documentType);
+      setExtractedItems(localRes.items);
       setStep("review");
     } catch (err: any) {
-      console.error("OCR Error:", err);
-      alert("Failed to process image with OCR: " + (err.message || err));
+      console.error("Scanner error:", err);
+      setBanner({
+        type: "error",
+        text: `Failed to scan documents: ${err instanceof Error ? err.message : String(err)}`,
+      });
       setStep("preview");
     }
   };
 
-  // Match extracted item against existing inventory/catalog
-  const crossCheckWithInventory = (item: ExtractedMedicine): ExtractedMedicine => {
-    if (!item.batchNumber) {
-      return { ...item, isExisting: false };
-    }
+  // ── 3. REVIEW TABLE MUTATIONS ────────────────────────────────────────────
 
-    const normBatch = item.batchNumber.trim().toUpperCase();
-    const existing = inventory.find(
-      (b) => b.batchNumber && b.batchNumber.trim().toUpperCase() === normBatch
-    );
+  const handleUpdateRow = (tempId: string, patch: Partial<ScannerMedicineRow>) => {
+    const recheckMatches =
+      patch.drugName !== undefined ||
+      patch.genericName !== undefined ||
+      patch.brandName !== undefined ||
+      patch.batchNumber !== undefined ||
+      patch.strength !== undefined ||
+      patch.dosageForm !== undefined ||
+      patch.barcode !== undefined;
 
-    if (existing) {
-      const catItem = catalog.find((c) => c.id === existing.id || c.drugName.toLowerCase() === existing.drugName.toLowerCase());
-      return {
-        ...item,
-        isExisting: true,
-        existingBatchId: existing.id,
-        existingOldQty: existing.quantity,
-        existingOldPrice: existing.unitPrice,
-        userDecision: item.userDecision || "update",
-        category: (catItem?.category || existing.category || item.category) as DrugCategory,
-      };
-    }
-
-    return { ...item, isExisting: false };
-  };
-
-  // ── 3. EDIT & MANIPULATION FUNCTIONS FOR REVIEW PAGE ───────────────────────
-
-  const handleUpdateItem = (id: string, field: keyof ExtractedMedicine, val: any) => {
     setExtractedItems((prev) =>
-      prev.map((item) => {
-        if (item.tempId !== id) return item;
-
-        const updated = { ...item, [field]: val };
-
-        // Re-validate row fields
-        const reasons: string[] = [];
-        if (!updated.drugName.trim()) reasons.push("Missing medicine name");
-        if (!updated.batchNumber.trim()) reasons.push("Batch number missing / needs review");
-        if (!updated.expiryDate.trim()) reasons.push("Expiry date missing / needs review");
-        if (updated.quantity === "" || isNaN(Number(updated.quantity))) reasons.push("Quantity missing / needs review");
-        if (updated.unitPrice === "" || isNaN(Number(updated.unitPrice))) reasons.push("Unit price missing / needs review");
-
-        updated.needsReview = reasons.length > 0;
-        updated.reviewReasons = reasons;
-
-        // Re-check inventory match if batch number changed
-        if (field === "batchNumber" || field === "drugName") {
-          return crossCheckWithInventory(updated);
-        }
-
-        return updated;
+      prev.map((row) => {
+        if (row.tempId !== tempId) return row;
+        const merged: ScannerMedicineRow = { ...row, ...patch };
+        return evaluateScannerRow(merged, inventory, catalog, { recheckMatches });
       })
     );
   };
 
   const handleAddBlankRow = () => {
-    const newItem: ExtractedMedicine = {
-      tempId: `manual-${Date.now()}`,
-      category: "anti_biotic",
-      categoryLabel: "Anti Biotic",
-      drugName: "",
-      batchNumber: "",
-      expiryDate: "",
-      quantity: "",
-      unitPrice: "",
-      needsReview: true,
-      reviewReasons: ["Newly added row — please fill details"],
-      isExisting: false,
-    };
-    setExtractedItems((prev) => [...prev, newItem]);
-    setEditingId(newItem.tempId);
+    const blank = evaluateScannerRow(
+      {
+        tempId: `manual-${Date.now()}`,
+        sourcePageIndex: 0,
+        sourceLabel: "Manual entry",
+        rawExtractedName: "",
+        drugName: "",
+        brandName: "",
+        genericName: "",
+        strength: "",
+        dosageForm: "",
+        activeIngredient: "",
+        manufacturer: "",
+        barcode: "",
+        category: "",
+        categoryLabel: "Unassigned",
+        purchasePrice: "",
+        sellingPrice: "",
+        totalLinePrice: "",
+        quantity: "",
+        batchNumber: "",
+        expiryDate: "",
+        safetyThreshold: 10,
+        overallConfidence: "high",
+        fieldConfidence: {
+          name: "high",
+          category: "high",
+          quantity: "high",
+          price: "high",
+          batchNumber: "high",
+          expiryDate: "high",
+        },
+        missingFields: [],
+        warnings: [],
+        needsReview: true,
+        reviewReasons: [],
+        action: "create_new",
+        candidateMatches: [],
+      },
+      inventory,
+      catalog
+    );
+    setExtractedItems((prev) => [...prev, blank]);
   };
 
-  const handleDuplicateRow = (item: ExtractedMedicine) => {
-    const dup: ExtractedMedicine = {
-      ...item,
-      tempId: `dup-${Date.now()}`,
-      batchNumber: item.batchNumber ? `${item.batchNumber}-COPY` : "",
-      isExisting: false,
-    };
+  const handleDuplicateRow = (row: ScannerMedicineRow) => {
+    const dup = evaluateScannerRow(
+      {
+        ...row,
+        tempId: `dup-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        batchNumber: row.batchNumber ? `${row.batchNumber}-2` : "",
+        action: "new_batch",
+        selectedBatchId: undefined,
+      },
+      inventory,
+      catalog
+    );
     setExtractedItems((prev) => [...prev, dup]);
   };
 
-  const handleDeleteRow = (id: string) => {
-    setExtractedItems((prev) => prev.filter((i) => i.tempId !== id));
+  const handleDeleteRow = (tempId: string) => {
+    setExtractedItems((prev) => prev.filter((r) => r.tempId !== tempId));
   };
 
-  // ── 4. STATS COMPUTATION ──────────────────────────────────────────────────
+  // ── 4. STATS & PRE-APPROVAL CHECKS ───────────────────────────────────────
 
   const stats = useMemo(() => {
-    const total = extractedItems.length;
-    const ready = extractedItems.filter((i) => !i.needsReview).length;
-    const reviewNeeded = extractedItems.filter((i) => i.needsReview).length;
-    const existing = extractedItems.filter((i) => i.isExisting).length;
-    const newItems = extractedItems.filter((i) => !i.isExisting).length;
-    return { total, ready, reviewNeeded, existing, newItems };
+    const active = extractedItems.filter((i) => i.action !== "skip");
+    const ready = active.filter((i) => !i.needsReview).length;
+    const reviewNeeded = active.filter((i) => i.needsReview).length;
+    const matched = active.filter((i) => i.candidateMatches.length > 0).length;
+    const expiredRows = active.filter(
+      (i) => i.expiryDate && normalizeAndValidateExpiry(i.expiryDate).isExpired
+    );
+    const unconfirmedReplace = active.filter(
+      (i) => i.action === "replace_batch" && !i.confirmBatchReplace
+    );
+    const unconfirmedPrice = active.filter((i) => {
+      if (i.action !== "add_to_batch" && i.action !== "replace_batch") return false;
+      const cand =
+        i.candidateMatches.find((c) => c.batchId === i.selectedBatchId) || i.candidateMatches[0];
+      return (
+        Boolean(cand) &&
+        i.sellingPrice !== "" &&
+        cand.unitPrice > 0 &&
+        Math.abs(Number(i.sellingPrice) - cand.unitPrice) > 0.01 &&
+        !i.confirmPriceChange
+      );
+    });
+    return {
+      total: extractedItems.length,
+      activeCount: active.length,
+      ready,
+      reviewNeeded,
+      matched,
+      expiredCount: expiredRows.length,
+      unconfirmedReplaceCount: unconfirmedReplace.length,
+      unconfirmedPriceCount: unconfirmedPrice.length,
+    };
   }, [extractedItems]);
 
-  // ── 5. FINAL IMPORT COMMIT TO POSTGRESQL / STORE ───────────────────────────
+  // ── 5. SAVE DRAFT (ISOLATED FROM LIVE STOCK) & FINAL ATOMIC COMMIT ───────
+
+  const handleSaveDraft = async () => {
+    if (extractedItems.length === 0) {
+      setBanner({ type: "warning", text: "Add or scan at least one medicine row before saving a draft." });
+      return;
+    }
+    setSavingDraft(true);
+    setBanner(null);
+    try {
+      const saved = await saveScannerDraft({
+        id: activeDraftId,
+        title: scanTitle.trim() || `Medicine Scan (${new Date().toLocaleDateString()})`,
+        documentType: detectedDocType,
+        status: stats.reviewNeeded > 0 ? "draft_incomplete" : "ready",
+        ocrEngine: usedEngine,
+        pageCount: Math.max(1, pages.length),
+        sources: pages,
+        items: extractedItems,
+      });
+      setActiveDraftId(saved.id);
+      await loadDraftsAndHistory();
+      setBanner({
+        type: "success",
+        text: `Saved as "${saved.status === "draft_incomplete" ? "Draft – Incomplete" : "Ready"}". Inventory, POS, and Customer Portal remain untouched until final approval.`,
+      });
+    } catch (err: any) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to save draft.",
+      });
+    } finally {
+      setSavingDraft(false);
+    }
+  };
+
+  const handleOpenDraft = (draft: ScannerDraftRecord) => {
+    setBanner(null);
+    setActiveDraftId(draft.id);
+    setScanTitle(draft.title);
+    setDetectedDocType(draft.documentType);
+    setUsedEngine(draft.ocrEngine);
+    setPages(draft.sources.map((s) => ({ ...s })));
+    setExtractedItems(
+      draft.items.map((r) => evaluateScannerRow(r, inventory, catalog))
+    );
+    setCommitIdempotencyKey("");
+    setActiveTab("import");
+    setStep("review");
+  };
+
+  const handleDeleteDraft = async (id: string) => {
+    try {
+      await deleteScannerDraft(id);
+      if (activeDraftId === id) setActiveDraftId(undefined);
+      await loadDraftsAndHistory();
+    } catch (err: any) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Unable to delete draft.",
+      });
+    }
+  };
+
+  const proceedToApproval = () => {
+    setBanner(null);
+    if (!commitIdempotencyKey) {
+      setCommitIdempotencyKey(`scan_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`);
+    }
+    setStep("approval");
+  };
 
   const handleFinalCommit = async () => {
-    // Check if any row has unresolved review flags
-    const invalidRows = extractedItems.filter((i) => i.needsReview);
-    if (invalidRows.length > 0) {
-      alert(
-        `Cannot import yet! ${invalidRows.length} item(s) still have "Needs Review" flags or missing required values. Please resolve them first.`
-      );
+    setBanner(null);
+    if (stats.activeCount === 0) {
+      setBanner({ type: "warning", text: "No active rows selected to commit." });
+      return;
+    }
+    if (stats.reviewNeeded > 0) {
+      setBanner({
+        type: "error",
+        text: `${stats.reviewNeeded} row(s) still have missing required fields or low-confidence errors. Fix them or save as Draft – Incomplete.`,
+      });
       setStep("review");
       return;
     }
-
-    let addedCount = 0;
-    let updatedCount = 0;
-    let skippedCount = 0;
-    let failedCount = 0;
-    const logDetails: { name: string; action: string; status: string; reason?: string }[] = [];
-
-    for (const item of extractedItems) {
-      if (item.userDecision === "skip") {
-        skippedCount++;
-        logDetails.push({ name: item.drugName, action: "Skip", status: "Skipped by user" });
-        continue;
-      }
-
-      try {
-        if (item.isExisting && item.existingBatchId && item.userDecision === "update") {
-          // Update existing inventory batch
-          await updateMedicine(item.existingBatchId, {
-            drugName: item.drugName,
-            category: item.category,
-            batchNumber: item.batchNumber,
-            expiryDate: item.expiryDate,
-            quantity: Number(item.quantity),
-            unitPrice: Number(item.unitPrice),
-          });
-          updatedCount++;
-          logDetails.push({ name: item.drugName, action: "Update", status: "Success" });
-        } else {
-          // Add as new medicine batch
-          const isRxItem = item.category !== "cosmetics";
-          await addCatalogItem({
-            drugName: item.drugName,
-            genericName: item.drugName,
-            category: item.category,
-            isRx: isRxItem,
-            batchNumber: item.batchNumber,
-            expiryDate: item.expiryDate,
-            quantity: Number(item.quantity),
-            unitPrice: Number(item.unitPrice),
-            inStock: Number(item.quantity) > 0,
-            safetyThreshold: 10,
-          } as any);
-          addedCount++;
-          logDetails.push({ name: item.drugName, action: "Add", status: "Success" });
-        }
-      } catch (err: any) {
-        console.error(`Import failed for ${item.drugName}:`, err);
-        failedCount++;
-        logDetails.push({ name: item.drugName, action: item.isExisting ? "Update" : "Add", status: "Failed", reason: err.message || String(err) });
-      }
+    if (stats.unconfirmedReplaceCount > 0 || stats.unconfirmedPriceCount > 0) {
+      setBanner({
+        type: "error",
+        text: "Please check all required batch replacement or selling-price change confirmations in the Review table.",
+      });
+      setStep("review");
+      return;
+    }
+    if (stats.expiredCount > 0 && !allowExpiredConfirmed) {
+      setBanner({
+        type: "warning",
+        text: "Expired medicine date detected. Check the confirmation box below before committing, or correct the date in Review.",
+      });
+      return;
     }
 
-    // Record import history log
-    const histRecord: ImportHistoryRecord = {
-      id: `imp-${Date.now()}`,
-      timestamp: new Date().toISOString(),
-      userName: currentUser?.name || "Inventory Manager",
-      userRole: currentUser?.role || "inventory",
-      addedCount,
-      updatedCount,
-      skippedCount,
-      failedCount,
-      details: logDetails,
-    };
+    const key =
+      commitIdempotencyKey || `scan_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    if (!commitIdempotencyKey) setCommitIdempotencyKey(key);
 
-    setImportHistory((prev) => [histRecord, ...prev]);
+    setCommitting(true);
+    try {
+      const { summary } = await commitScannerImport({
+        idempotencyKey: key,
+        draftId: activeDraftId,
+        items: extractedItems,
+        allowExpiredConfirmed,
+      });
 
-    setSummaryData({
-      added: addedCount,
-      updated: updatedCount,
-      skipped: skippedCount,
-      failed: failedCount,
-      details: logDetails,
-    });
-
-    setStep("summary");
+      setSummaryData(summary);
+      setActiveDraftId(undefined);
+      setCommitIdempotencyKey("");
+      await Promise.all([refreshDashboardData(), loadDraftsAndHistory()]);
+      setStep("summary");
+    } catch (err: any) {
+      setBanner({
+        type: "error",
+        text: err instanceof Error ? err.message : "Failed to commit scanner import.",
+      });
+    } finally {
+      setCommitting(false);
+    }
   };
 
-  // ── RENDER COMPONENT ─────────────────────────────────────────────────────
+  const unapprovedDraftCount = drafts.filter((d) => d.status !== "approved").length;
 
   return (
     <div className="flex flex-col gap-6 max-w-7xl mx-auto pb-12">
-      {/* Top Header Navigation */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+      {/* Header & Navigation Tabs */}
+      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="flex items-center gap-3">
           <Link
             href="/inventory"
@@ -377,16 +606,15 @@ function MedicineImportContent() {
           <div>
             <h1 className="text-2xl font-bold text-foreground flex items-center gap-2">
               <Sparkles className="h-6 w-6 text-teal-400" />
-              Medicine List Review & Import
+              Smart Medicine Scanner 2.0
             </h1>
             <p className="text-sm text-muted">
-              Scan paper delivery invoices, lists, or camera photos to extract, review, and import medicine batches into inventory.
+              Scan printed lists, handwritten sheets, supplier invoices, receipts, or multi-page PDFs into structured stock updates.
             </p>
           </div>
         </div>
 
-        {/* Tab switch between Import & History */}
-        <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 p-1 rounded-xl">
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-900 border border-slate-800 p-1 rounded-xl shrink-0">
           <Button
             size="sm"
             variant={activeTab === "import" ? "default" : "ghost"}
@@ -394,7 +622,16 @@ function MedicineImportContent() {
             onClick={() => setActiveTab("import")}
           >
             <Upload className="mr-1.5 h-4 w-4" />
-            New Import
+            Scanner Workflow
+          </Button>
+          <Button
+            size="sm"
+            variant={activeTab === "drafts" ? "default" : "ghost"}
+            className={activeTab === "drafts" ? "bg-teal-600 hover:bg-teal-700 text-white font-semibold" : "text-slate-400"}
+            onClick={() => setActiveTab("drafts")}
+          >
+            <FileEdit className="mr-1.5 h-4 w-4" />
+            Drafts ({unapprovedDraftCount})
           </Button>
           <Button
             size="sm"
@@ -403,108 +640,98 @@ function MedicineImportContent() {
             onClick={() => setActiveTab("history")}
           >
             <History className="mr-1.5 h-4 w-4" />
-            Import History ({importHistory.length})
+            Import History ({history.length})
           </Button>
         </div>
       </div>
 
-      {activeTab === "history" ? (
-        /* History View */
-        <Card className="border-slate-800 bg-slate-900/60">
-          <CardHeader>
-            <CardTitle className="text-foreground flex items-center gap-2">
-              <History className="h-5 w-5 text-teal-400" />
-              Audit Log & Import History
-            </CardTitle>
-            <CardDescription className="text-muted">
-              Record of past OCR & list import sessions, showing added, updated, and failed medicine batches.
-            </CardDescription>
-          </CardHeader>
-          <CardContent>
-            {importHistory.length === 0 ? (
-              <div className="text-center py-12 text-slate-400">
-                <Clock className="h-10 w-10 mx-auto mb-2 opacity-50" />
-                <p>No import sessions recorded in this session yet.</p>
-              </div>
-            ) : (
-              <div className="space-y-4">
-                {importHistory.map((rec) => (
-                  <div key={rec.id} className="p-4 rounded-xl border border-slate-800 bg-slate-950/80 space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-800 pb-2">
-                      <div>
-                        <span className="text-sm font-semibold text-white">{new Date(rec.timestamp).toLocaleString()}</span>
-                        <span className="text-xs text-slate-400 ml-3">By {rec.userName} ({rec.userRole})</span>
-                      </div>
-                      <div className="flex gap-2">
-                        <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/30">+{rec.addedCount} Added</Badge>
-                        <Badge className="bg-blue-500/20 text-blue-300 border-blue-500/30">{rec.updatedCount} Updated</Badge>
-                        {rec.skippedCount > 0 && <Badge className="bg-slate-700 text-slate-300">{rec.skippedCount} Skipped</Badge>}
-                        {rec.failedCount > 0 && <Badge className="bg-red-500/20 text-red-300 border-red-500/30">{rec.failedCount} Failed</Badge>}
-                      </div>
-                    </div>
+      {/* Inline Status / Error Banner (no window.alert) */}
+      {banner && (
+        <div
+          className={`flex items-start justify-between gap-3 rounded-xl border p-3.5 text-sm ${
+            banner.type === "error"
+              ? "border-red-500/40 bg-red-500/10 text-red-200"
+              : banner.type === "warning"
+              ? "border-amber-500/40 bg-amber-500/10 text-amber-200"
+              : banner.type === "success"
+              ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-200"
+              : "border-blue-500/40 bg-blue-500/10 text-blue-200"
+          }`}
+        >
+          <div className="flex items-start gap-2.5">
+            <Info className="h-4 w-4 mt-0.5 shrink-0" />
+            <span>{banner.text}</span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setBanner(null)}
+            className="text-xs opacity-75 hover:opacity-100 shrink-0"
+          >
+            Dismiss
+          </button>
+        </div>
+      )}
 
-                    {rec.details && rec.details.length > 0 && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-3 gap-2 text-xs">
-                        {rec.details.map((d, i) => (
-                          <div key={i} className="flex items-center justify-between p-2 rounded bg-slate-900 border border-slate-800">
-                            <span className="text-slate-200 truncate font-medium">{d.name}</span>
-                            <span className={d.status === "Success" ? "text-emerald-400 font-semibold" : "text-amber-400"}>
-                              {d.action}: {d.status}
-                            </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                ))}
-              </div>
-            )}
-          </CardContent>
-        </Card>
+      {activeTab !== "import" ? (
+        <ScannerDraftsPanel
+          mode={activeTab}
+          drafts={drafts}
+          history={history}
+          loading={loadingDrafts}
+          onOpenDraft={handleOpenDraft}
+          onDeleteDraft={handleDeleteDraft}
+        />
       ) : (
-        /* Workflow Stepper Container */
         <div className="space-y-6">
-          {/* Step Breadcrumbs */}
+          {/* Stepper */}
           <div className="flex items-center justify-between gap-2 overflow-x-auto pb-2 border-b border-slate-800 text-xs sm:text-sm font-medium">
-            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg ${step === "upload" ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40" : "text-slate-400"}`}>
-              <span>1. Upload / Camera</span>
-            </div>
-            <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
-            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg ${step === "preview" ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40" : "text-slate-400"}`}>
-              <span>2. Preview</span>
-            </div>
-            <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
-            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg ${step === "processing" ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40" : "text-slate-400"}`}>
-              <span>3. OCR Scan</span>
-            </div>
-            <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
-            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg ${step === "review" ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40" : "text-slate-400"}`}>
-              <span>4. Review & Edit</span>
-            </div>
-            <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
-            <div className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg ${step === "approval" ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40" : "text-slate-400"}`}>
-              <span>5. Final Approval</span>
-            </div>
+            {(
+              [
+                { key: "upload", label: "1. Capture / Upload" },
+                { key: "preview", label: "2. Page Queue" },
+                { key: "processing", label: "3. Extraction" },
+                { key: "review", label: "4. Review & Match" },
+                { key: "approval", label: "5. Final Approval" },
+              ] as const
+            ).map((item, idx, arr) => (
+              <div key={item.key} className="contents">
+                <div
+                  className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg whitespace-nowrap ${
+                    step === item.key
+                      ? "bg-teal-500/20 text-teal-300 font-bold border border-teal-500/40"
+                      : "text-slate-400"
+                  }`}
+                >
+                  <span>{item.label}</span>
+                </div>
+                {idx < arr.length - 1 && (
+                  <ArrowRight className="h-4 w-4 text-slate-600 shrink-0" />
+                )}
+              </div>
+            ))}
           </div>
 
-          {/* STEP 1: UPLOAD / CAMERA */}
+          {/* STEP 1: CAPTURE / UPLOAD */}
           {step === "upload" && (
-            <Card className="border-slate-800 bg-slate-900/70 p-6">
+            <Card className="border-slate-800 bg-slate-900/70 p-6 space-y-6">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                {/* File Upload Option */}
+                {/* Multi-file Images + PDF Upload */}
                 <div className="flex flex-col items-center justify-center p-8 rounded-2xl border-2 border-dashed border-slate-700 bg-slate-950/60 hover:border-teal-500/50 hover:bg-slate-900/80 transition-all text-center">
-                  <div className="h-16 w-16 rounded-full bg-teal-500/10 flex items-center justify-center text-teal-400 mb-4 border border-teal-500/30">
-                    <Upload className="h-8 w-8" />
+                  <div className="h-14 w-14 rounded-full bg-teal-500/10 flex items-center justify-center text-teal-400 mb-4 border border-teal-500/30">
+                    <Upload className="h-7 w-7" />
                   </div>
-                  <h3 className="text-lg font-bold text-white mb-1">Upload Medicine List File</h3>
-                  <p className="text-xs text-slate-400 mb-6 max-w-xs">
-                    Select an image (JPEG, PNG, WEBP) or photo of your medicine shipment list.
+                  <h3 className="text-lg font-bold text-white mb-1">
+                    Upload Images or PDFs
+                  </h3>
+                  <p className="text-xs text-slate-400 mb-6 max-w-sm">
+                    Select one or multiple photos (JPEG, PNG, WEBP) or multi-page PDF documents (printed lists, handwritten notes, invoices, receipts).
                   </p>
                   <input
                     type="file"
                     ref={fileInputRef}
-                    accept="image/*"
-                    onChange={handleFileChange}
+                    accept="image/*,.pdf,application/pdf"
+                    multiple
+                    onChange={handleFilesSelected}
                     className="hidden"
                   />
                   <Button
@@ -512,18 +739,18 @@ function MedicineImportContent() {
                     className="bg-teal-600 hover:bg-teal-500 text-white font-semibold gap-2"
                   >
                     <FileText className="h-4 w-4" />
-                    Browse Device Storage
+                    Select Images or PDF
                   </Button>
                 </div>
 
-                {/* Camera Option */}
+                {/* Live Multi-Page Camera */}
                 <div className="flex flex-col items-center justify-center p-8 rounded-2xl border-2 border-dashed border-slate-700 bg-slate-950/60 hover:border-teal-500/50 hover:bg-slate-900/80 transition-all text-center">
-                  <div className="h-16 w-16 rounded-full bg-amber-500/10 flex items-center justify-center text-amber-400 mb-4 border border-amber-500/30">
-                    <Camera className="h-8 w-8" />
+                  <div className="h-14 w-14 rounded-full bg-amber-500/10 flex items-center justify-center text-amber-400 mb-4 border border-amber-500/30">
+                    <Camera className="h-7 w-7" />
                   </div>
-                  <h3 className="text-lg font-bold text-white mb-1">Use Live Camera</h3>
-                  <p className="text-xs text-slate-400 mb-6 max-w-xs">
-                    Snap a live photo of paper invoices or physical medicine boxes using your camera.
+                  <h3 className="text-lg font-bold text-white mb-1">Multi-Page Live Camera</h3>
+                  <p className="text-xs text-slate-400 mb-6 max-w-sm">
+                    Snap multiple pages of supplier invoices, handwritten medicine sheets, or box labels in sequence.
                   </p>
                   {!cameraActive ? (
                     <Button
@@ -541,7 +768,7 @@ function MedicineImportContent() {
                       </div>
                       <div className="flex gap-2">
                         <Button onClick={captureCameraPhoto} className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold">
-                          Snap Photo
+                          Snap Page
                         </Button>
                         <Button onClick={stopCamera} variant="ghost" className="text-slate-400">
                           Cancel
@@ -552,55 +779,161 @@ function MedicineImportContent() {
                 </div>
               </div>
 
-              {/* Rules & Guidance */}
-              <div className="mt-6 p-4 rounded-xl border border-teal-500/20 bg-teal-500/5 text-xs text-slate-300 space-y-2">
-                <div className="flex items-center gap-2 font-bold text-teal-300">
+              <div className="rounded-xl border border-teal-500/20 bg-teal-500/5 p-4 text-xs text-slate-300 space-y-1.5">
+                <p className="font-semibold text-teal-300 flex items-center gap-1.5">
                   <Info className="h-4 w-4" />
-                  Best Practices for OCR Recognition:
-                </div>
+                  Smart Medicine Scanner 2.0 Guarantees
+                </p>
                 <ul className="list-disc list-inside space-y-1 text-slate-400">
-                  <li>Group items under Category headings (e.g. <strong className="text-teal-300">ANTIBIOTICS</strong>, <strong className="text-teal-300">VITAMINS & MINERALS</strong>).</li>
-                  <li>Include drug name, dosage, batch number, expiry date (YYYY-MM or MM/YYYY), quantity, and price.</li>
-                  <li>Full medicine names with dosages (e.g., "Amoxicillin 500mg Tablets BP") will be preserved completely.</li>
-                  <li>Nothing will be saved to the database until you explicitly review and approve.</li>
+                  <li>Extracted names are preserved verbatim and never silently overwritten with guessed matches.</li>
+                  <li>Matching existing batches add quantities (<strong className="text-slate-200">existing + scanned</strong>) instead of overwriting stock.</li>
+                  <li>Incomplete scans can be saved as <strong className="text-slate-200">Draft – Incomplete</strong> without affecting live POS, Pharmacist, or Portal stock.</li>
                 </ul>
               </div>
             </Card>
           )}
 
-          {/* STEP 2: PREVIEW */}
-          {step === "preview" && selectedImage && (
-            <Card className="border-slate-800 bg-slate-900/70 p-6">
-              <div className="flex flex-col md:flex-row gap-6 items-center">
-                <div className="w-full md:w-1/2 flex flex-col items-center gap-3">
-                  <div className="relative w-full max-h-96 rounded-xl overflow-hidden border border-slate-700 bg-black flex items-center justify-center p-2">
-                    <img src={selectedImage} alt="Selected Medicine List" className="max-h-80 object-contain rounded" />
-                  </div>
-                  <p className="text-xs text-slate-400 italic">{fileName || "Selected Image"}</p>
-                </div>
-
-                <div className="w-full md:w-1/2 space-y-4">
-                  <h3 className="text-xl font-bold text-white">Confirm Medicine List Image</h3>
-                  <p className="text-sm text-slate-300">
-                    Verify that text and medicine details in the image are clear, well-lit, and readable before scanning.
+          {/* STEP 2: MULTI-PAGE PREVIEW & OCR ENGINE SELECTION */}
+          {step === "preview" && pages.length > 0 && (
+            <Card className="border-slate-800 bg-slate-900/70 p-6 space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-800 pb-4">
+                <div>
+                  <h2 className="text-xl font-bold text-white">
+                    Document Queue ({pages.length} page{pages.length > 1 ? "s" : ""})
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    Add additional pages/files, verify readability, and choose extraction strategy.
                   </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <input
+                    type="file"
+                    ref={fileInputRef}
+                    accept="image/*,.pdf,application/pdf"
+                    multiple
+                    onChange={handleFilesSelected}
+                    className="hidden"
+                  />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="border-teal-500/40 text-teal-300 hover:bg-teal-500/10"
+                  >
+                    <Plus className="mr-1.5 h-3.5 w-3.5" />
+                    Add More Files / PDFs
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={cameraActive ? captureCameraPhoto : startCamera}
+                    className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                  >
+                    <Camera className="mr-1.5 h-3.5 w-3.5" />
+                    {cameraActive ? "Snap Another Page" : "Snap More Pages"}
+                  </Button>
+                </div>
+              </div>
 
-                  <div className="p-3 rounded-lg border border-slate-800 bg-slate-950 text-xs text-slate-400 space-y-1">
-                    <p>✓ Image loaded successfully</p>
-                    <p>✓ Ready for OCR text extraction</p>
-                  </div>
-
-                  <div className="flex flex-wrap gap-3 pt-4">
-                    <Button onClick={runOCR} className="bg-teal-600 hover:bg-teal-500 text-white font-semibold gap-2 flex-1">
-                      <Sparkles className="h-4 w-4" />
-                      Start OCR Scan & Extraction
+              {cameraActive && (
+                <div className="flex flex-col items-center gap-3 rounded-xl border border-slate-800 bg-slate-950 p-4">
+                  <video ref={videoRef} autoPlay playsInline className="max-h-56 rounded-lg border border-teal-500" />
+                  <div className="flex gap-2">
+                    <Button size="sm" onClick={captureCameraPhoto} className="bg-emerald-600 hover:bg-emerald-500 text-white">
+                      Capture Page
                     </Button>
-                    <Button onClick={handleResetImage} variant="outline" className="border-slate-700 text-slate-300 hover:bg-slate-800">
-                      <RotateCcw className="mr-1.5 h-4 w-4" />
-                      Choose Different Image
+                    <Button size="sm" variant="ghost" onClick={stopCamera} className="text-slate-400">
+                      Close Camera
                     </Button>
                   </div>
                 </div>
+              )}
+
+              {/* Page Thumbnails Grid */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+                {pages.map((p, idx) => (
+                  <div
+                    key={p.id}
+                    className="rounded-xl border border-slate-800 bg-slate-950 overflow-hidden flex flex-col"
+                  >
+                    <div className="h-44 bg-black flex items-center justify-center p-2">
+                      {p.previewDataUrl ? (
+                        <img
+                          src={p.previewDataUrl}
+                          alt={`${p.fileName} page ${p.pageNumber}`}
+                          className="max-h-40 object-contain rounded"
+                        />
+                      ) : (
+                        <FileText className="h-10 w-10 text-slate-500" />
+                      )}
+                    </div>
+                    <div className="p-3 flex items-center justify-between gap-2 border-t border-slate-800 text-xs">
+                      <div className="min-w-0">
+                        <p className="font-medium text-white truncate">
+                          {idx + 1}. {p.fileName}
+                        </p>
+                        <p className="text-[11px] text-slate-400">
+                          Page {p.pageNumber} · {p.sourceKind.replace("_", " ")}
+                        </p>
+                      </div>
+                      <Button
+                        size="icon"
+                        variant="ghost"
+                        onClick={() => removePage(p.id)}
+                        className="h-7 w-7 text-red-400 hover:bg-red-500/20 shrink-0"
+                        title="Remove page"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </Button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              {/* Scan Title & Extraction Strategy */}
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4 rounded-xl border border-slate-800 bg-slate-950/70 p-4">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300">Scan Session Title</label>
+                  <Input
+                    value={scanTitle}
+                    onChange={(e) => setScanTitle(e.target.value)}
+                    placeholder="e.g. Supplier Invoice #1042"
+                    className="h-9 text-sm border-slate-700 bg-slate-900"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-slate-300">OCR Extraction Engine</label>
+                  <select
+                    value={ocrMode}
+                    onChange={(e) => setOcrMode(e.target.value as "hybrid" | "local")}
+                    className="w-full h-9 rounded-md border border-slate-700 bg-slate-900 px-3 text-xs text-slate-100"
+                  >
+                    <option value="hybrid">
+                      Hybrid Gemini Vision AI + Local Fallback (Recommended for invoices &amp; handwriting)
+                    </option>
+                    <option value="local">
+                      Local Browser OCR Only (pdfjs-dist + Tesseract, $0 external cost)
+                    </option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap gap-3">
+                <Button
+                  onClick={runScan}
+                  className="bg-teal-600 hover:bg-teal-500 text-white font-semibold gap-2 flex-1 sm:flex-initial"
+                >
+                  <Sparkles className="h-4 w-4" />
+                  Analyze &amp; Extract {pages.length} Page{pages.length > 1 ? "s" : ""}
+                </Button>
+                <Button
+                  onClick={handleResetScan}
+                  variant="outline"
+                  className="border-slate-700 text-slate-300 hover:bg-slate-800"
+                >
+                  <RotateCcw className="mr-1.5 h-4 w-4" />
+                  Reset Queue
+                </Button>
               </div>
             </Card>
           )}
@@ -608,320 +941,257 @@ function MedicineImportContent() {
           {/* STEP 3: PROCESSING */}
           {step === "processing" && (
             <Card className="border-slate-800 bg-slate-900/70 p-12 text-center">
-              <div className="mx-auto mb-6 h-16 w-16 rounded-full bg-teal-500/20 text-teal-400 flex items-center justify-center animate-pulse border border-teal-500/40">
+              <div className="mx-auto mb-6 h-16 w-16 rounded-full bg-teal-500/20 text-teal-400 flex items-center justify-center border border-teal-500/40">
                 <Loader2 className="h-8 w-8 animate-spin" />
               </div>
-              <h2 className="text-2xl font-bold text-white mb-2">Analyzing & Extracting Medicine List</h2>
+              <h2 className="text-2xl font-bold text-white mb-2">
+                Extracting &amp; Cross-Checking Medicines
+              </h2>
               <p className="text-sm text-slate-400 mb-6">{ocrStatusText}</p>
-
               <div className="w-full max-w-md mx-auto bg-slate-950 h-3 rounded-full overflow-hidden border border-slate-800">
-                <div className="bg-teal-500 h-full transition-all duration-300" style={{ width: `${ocrProgress}%` }} />
+                <div
+                  className="bg-teal-500 h-full transition-all duration-300"
+                  style={{ width: `${ocrProgress}%` }}
+                />
               </div>
             </Card>
           )}
 
-          {/* STEP 4: REVIEW PAGE */}
+          {/* STEP 4: STRUCTURED REVIEW, MATCHING & DRAFT MODE */}
           {step === "review" && (
-            <div className="space-y-6">
-              {/* Summary Stats Banner */}
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
-                <div className="p-4 rounded-xl border border-slate-800 bg-slate-900/80">
-                  <p className="text-xs font-semibold text-slate-400">Total Detected</p>
-                  <p className="text-2xl font-bold text-white">{stats.total}</p>
+            <div className="space-y-5">
+              {/* Metadata & KPI Summary */}
+              <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
+                <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900/80">
+                  <p className="text-[11px] font-semibold text-slate-400">Detected Format</p>
+                  <p className="text-sm font-bold text-white mt-1">{docTypeLabel(detectedDocType)}</p>
+                  <p className="text-[11px] text-slate-500">
+                    {usedEngine === "gemini_hybrid" ? "Vision AI Engine" : "Local Browser OCR"}
+                  </p>
                 </div>
-                <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10">
-                  <p className="text-xs font-semibold text-emerald-300">Ready to Add</p>
-                  <p className="text-2xl font-bold text-emerald-400">{stats.ready}</p>
+                <div className="p-3.5 rounded-xl border border-slate-800 bg-slate-900/80">
+                  <p className="text-[11px] font-semibold text-slate-400">Active Rows</p>
+                  <p className="text-2xl font-bold text-white tabular-nums">{stats.activeCount}</p>
                 </div>
-                <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10">
-                  <p className="text-xs font-semibold text-amber-300">Needs Review</p>
-                  <p className="text-2xl font-bold text-amber-400">{stats.reviewNeeded}</p>
+                <div className="p-3.5 rounded-xl border border-emerald-500/30 bg-emerald-500/10">
+                  <p className="text-[11px] font-semibold text-emerald-300">Ready</p>
+                  <p className="text-2xl font-bold text-emerald-400 tabular-nums">{stats.ready}</p>
                 </div>
-                <div className="p-4 rounded-xl border border-blue-500/30 bg-blue-500/10">
-                  <p className="text-xs font-semibold text-blue-300">Existing Batches</p>
-                  <p className="text-2xl font-bold text-blue-400">{stats.existing}</p>
+                <div className="p-3.5 rounded-xl border border-amber-500/30 bg-amber-500/10">
+                  <p className="text-[11px] font-semibold text-amber-300">Needs Review</p>
+                  <p className="text-2xl font-bold text-amber-400 tabular-nums">{stats.reviewNeeded}</p>
+                </div>
+                <div className="p-3.5 rounded-xl border border-blue-500/30 bg-blue-500/10">
+                  <p className="text-[11px] font-semibold text-blue-300">Catalog Matches</p>
+                  <p className="text-2xl font-bold text-blue-400 tabular-nums">{stats.matched}</p>
                 </div>
               </div>
 
               {/* Action Toolbar */}
               <div className="flex flex-wrap items-center justify-between gap-3 bg-slate-900/90 border border-slate-800 p-4 rounded-xl">
-                <div className="flex items-center gap-2">
-                  <Button onClick={handleAddBlankRow} variant="outline" size="sm" className="border-teal-500/40 text-teal-300 hover:bg-teal-500/10">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Button
+                    type="button"
+                    onClick={handleAddBlankRow}
+                    variant="outline"
+                    size="sm"
+                    className="border-teal-500/40 text-teal-300 hover:bg-teal-500/10"
+                  >
                     <Plus className="mr-1.5 h-4 w-4" />
-                    Add Missing Medicine
+                    Add Missing Row
                   </Button>
-                  <Button onClick={handleResetImage} variant="ghost" size="sm" className="text-slate-400">
+                  <Button
+                    type="button"
+                    onClick={handleSaveDraft}
+                    disabled={savingDraft || extractedItems.length === 0}
+                    variant="outline"
+                    size="sm"
+                    className="border-amber-500/40 text-amber-300 hover:bg-amber-500/10"
+                  >
+                    <Save className="mr-1.5 h-4 w-4" />
+                    {savingDraft ? "Saving Draft..." : "Save as Draft – Incomplete"}
+                  </Button>
+                  <Button
+                    type="button"
+                    onClick={handleResetScan}
+                    variant="ghost"
+                    size="sm"
+                    className="text-slate-400"
+                  >
                     <RotateCcw className="mr-1.5 h-4 w-4" />
-                    Back to Upload
+                    New Scan
                   </Button>
                 </div>
 
-                <div className="flex items-center gap-3">
-                  <Button
-                    onClick={() => setStep("approval")}
-                    disabled={extractedItems.length === 0}
-                    className="bg-teal-600 hover:bg-teal-500 text-white font-semibold gap-2"
-                  >
-                    Proceed to Final Approval ({extractedItems.length})
-                    <ArrowRight className="h-4 w-4" />
-                  </Button>
-                </div>
+                <Button
+                  type="button"
+                  onClick={proceedToApproval}
+                  disabled={stats.activeCount === 0}
+                  className="bg-teal-600 hover:bg-teal-500 text-white font-semibold gap-2"
+                >
+                  Proceed to Final Approval ({stats.activeCount})
+                  <ArrowRight className="h-4 w-4" />
+                </Button>
               </div>
 
-              {/* Medicines Editable Table */}
-              <Card className="border-slate-800 bg-slate-900/70 overflow-hidden">
-                <div className="overflow-x-auto">
-                  <table className="w-full text-left text-sm text-slate-200">
-                    <thead className="bg-slate-950 text-xs uppercase tracking-wider text-slate-400 border-b border-slate-800">
-                      <tr>
-                        <th className="p-3">Category</th>
-                        <th className="p-3">Medicine Name (Preserved Full Name)</th>
-                        <th className="p-3">Batch No</th>
-                        <th className="p-3">Expiry Date</th>
-                        <th className="p-3">Stock Qty</th>
-                        <th className="p-3">Unit Price</th>
-                        <th className="p-3">Status</th>
-                        <th className="p-3 text-right">Actions</th>
-                      </tr>
-                    </thead>
-                    <tbody className="divide-y divide-slate-800">
-                      {extractedItems.map((item) => {
-                        const isEditing = editingId === item.tempId;
-
-                        return (
-                          <tr
-                            key={item.tempId}
-                            className={`hover:bg-slate-800/50 transition-colors ${
-                              item.needsReview
-                                ? "bg-amber-500/5 border-l-4 border-l-amber-500"
-                                : item.isExisting
-                                ? "bg-blue-500/5 border-l-4 border-l-blue-500"
-                                : "border-l-4 border-l-emerald-500"
-                            }`}
-                          >
-                            {/* Category */}
-                            <td className="p-3 min-w-[160px]">
-                              <CategorySelect
-                                value={item.category}
-                                onChange={(val: DrugCategory) => handleUpdateItem(item.tempId, "category", val)}
-                              />
-                            </td>
-
-                            {/* Medicine Name */}
-                            <td className="p-3 min-w-[220px]">
-                              <Input
-                                value={item.drugName}
-                                onChange={(e) => handleUpdateItem(item.tempId, "drugName", e.target.value)}
-                                className={`text-sm ${!item.drugName ? "border-red-500 bg-red-500/10" : "border-slate-700 bg-slate-950"}`}
-                                placeholder="Medicine Name & Dosage"
-                              />
-                            </td>
-
-                            {/* Batch Number */}
-                            <td className="p-3 min-w-[130px]">
-                              <Input
-                                value={item.batchNumber}
-                                onChange={(e) => handleUpdateItem(item.tempId, "batchNumber", e.target.value)}
-                                className={`text-sm ${!item.batchNumber ? "border-amber-500 bg-amber-500/10" : "border-slate-700 bg-slate-950"}`}
-                                placeholder="e.g. AB123"
-                              />
-                            </td>
-
-                            {/* Expiry Date */}
-                            <td className="p-3 min-w-[130px]">
-                              <Input
-                                value={item.expiryDate}
-                                onChange={(e) => handleUpdateItem(item.tempId, "expiryDate", e.target.value)}
-                                className={`text-sm ${!item.expiryDate ? "border-amber-500 bg-amber-500/10" : "border-slate-700 bg-slate-950"}`}
-                                placeholder="YYYY-MM"
-                              />
-                            </td>
-
-                            {/* Quantity */}
-                            <td className="p-3 w-28">
-                              <Input
-                                type="number"
-                                value={item.quantity}
-                                onChange={(e) => handleUpdateItem(item.tempId, "quantity", e.target.value === "" ? "" : Number(e.target.value))}
-                                className={`text-sm ${item.quantity === "" ? "border-amber-500 bg-amber-500/10" : "border-slate-700 bg-slate-950"}`}
-                                placeholder="Qty"
-                              />
-                            </td>
-
-                            {/* Unit Price */}
-                            <td className="p-3 w-28">
-                              <Input
-                                type="number"
-                                step="0.01"
-                                value={item.unitPrice}
-                                onChange={(e) => handleUpdateItem(item.tempId, "unitPrice", e.target.value === "" ? "" : Number(e.target.value))}
-                                className={`text-sm ${item.unitPrice === "" ? "border-amber-500 bg-amber-500/10" : "border-slate-700 bg-slate-950"}`}
-                                placeholder="ETB"
-                              />
-                            </td>
-
-                            {/* Status & Badges */}
-                            <td className="p-3 min-w-[140px]">
-                              {item.needsReview ? (
-                                <Badge className="bg-amber-500/20 text-amber-300 border-amber-500/40 flex items-center gap-1 w-fit">
-                                  <AlertTriangle className="h-3 w-3" />
-                                  Needs Review
-                                </Badge>
-                              ) : item.isExisting ? (
-                                <Badge className="bg-blue-500/20 text-blue-300 border-blue-500/40 flex items-center gap-1 w-fit">
-                                  <Info className="h-3 w-3" />
-                                  Existing Batch
-                                </Badge>
-                              ) : (
-                                <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/40 flex items-center gap-1 w-fit">
-                                  <CheckCircle2 className="h-3 w-3" />
-                                  New Item
-                                </Badge>
-                              )}
-
-                              {item.isExisting && (
-                                <div className="mt-1 text-[11px] text-slate-400">
-                                  Old Qty: {item.existingOldQty} | Price: {item.existingOldPrice} ETB
-                                  <div className="mt-1 flex gap-1">
-                                    <button
-                                      onClick={() => handleUpdateItem(item.tempId, "userDecision", "update")}
-                                      className={`px-1.5 py-0.5 rounded text-[10px] ${item.userDecision !== "new_batch" && item.userDecision !== "skip" ? "bg-blue-600 text-white" : "bg-slate-800 text-slate-400"}`}
-                                    >
-                                      Update
-                                    </button>
-                                    <button
-                                      onClick={() => handleUpdateItem(item.tempId, "userDecision", "new_batch")}
-                                      className={`px-1.5 py-0.5 rounded text-[10px] ${item.userDecision === "new_batch" ? "bg-emerald-600 text-white" : "bg-slate-800 text-slate-400"}`}
-                                    >
-                                      As New
-                                    </button>
-                                    <button
-                                      onClick={() => handleUpdateItem(item.tempId, "userDecision", "skip")}
-                                      className={`px-1.5 py-0.5 rounded text-[10px] ${item.userDecision === "skip" ? "bg-red-600 text-white" : "bg-slate-800 text-slate-400"}`}
-                                    >
-                                      Skip
-                                    </button>
-                                  </div>
-                                </div>
-                              )}
-                            </td>
-
-                            {/* Actions */}
-                            <td className="p-3 text-right">
-                              <div className="flex items-center justify-end gap-1">
-                                <Button
-                                  size="icon"
-                                  variant="ghost"
-                                  onClick={() => handleDuplicateRow(item)}
-                                  title="Duplicate Row"
-                                  className="h-8 w-8 text-slate-400 hover:text-white"
-                                >
-                                  <Copy className="h-4 w-4" />
-                                </Button>
-                                <Button
-                                  size="icon"
-                                  variant="ghost"
-                                  onClick={() => handleDeleteRow(item.tempId)}
-                                  title="Delete Row"
-                                  className="h-8 w-8 text-red-400 hover:bg-red-500/20"
-                                >
-                                  <Trash2 className="h-4 w-4" />
-                                </Button>
-                              </div>
-                            </td>
-                          </tr>
-                        );
-                      })}
-                    </tbody>
-                  </table>
-                </div>
-              </Card>
+              <ScannerReviewTable
+                items={extractedItems}
+                onUpdateRow={handleUpdateRow}
+                onDuplicateRow={handleDuplicateRow}
+                onDeleteRow={handleDeleteRow}
+              />
             </div>
           )}
 
-          {/* STEP 5: APPROVAL PAGE */}
+          {/* STEP 5: FINAL APPROVAL */}
           {step === "approval" && (
             <Card className="border-slate-800 bg-slate-900/70 p-6 space-y-6">
               <div className="flex flex-col md:flex-row items-start md:items-center justify-between gap-4 border-b border-slate-800 pb-4">
                 <div>
                   <h2 className="text-2xl font-bold text-white flex items-center gap-2">
                     <ShieldAlert className="h-6 w-6 text-teal-400" />
-                    Review & Approve Medicines
+                    Review &amp; Approve Stock Commit
                   </h2>
                   <p className="text-sm text-slate-400">
-                    Final confirmation before inserting or updating stock batches in the PostgreSQL database.
+                    Transactional commit updates inventory, catalog, and immutable audit logs atomically.
                   </p>
                 </div>
 
-                <div className="flex gap-2">
-                  <Button onClick={() => setStep("review")} variant="outline" className="border-slate-700 text-slate-300">
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    onClick={() => setStep("review")}
+                    variant="outline"
+                    disabled={committing}
+                    className="border-slate-700 text-slate-300"
+                  >
                     Back to Review
                   </Button>
-                  <Button onClick={handleFinalCommit} className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold gap-2">
-                    <PackageCheck className="h-4 w-4" />
-                    Add All to Inventory
+                  <Button
+                    onClick={handleFinalCommit}
+                    disabled={
+                      committing ||
+                      stats.reviewNeeded > 0 ||
+                      stats.unconfirmedReplaceCount > 0 ||
+                      stats.unconfirmedPriceCount > 0
+                    }
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white font-semibold gap-2"
+                  >
+                    {committing ? (
+                      <Loader2 className="h-4 w-4 animate-spin" />
+                    ) : (
+                      <PackageCheck className="h-4 w-4" />
+                    )}
+                    {committing ? "Committing Transaction..." : "Approve & Update Inventory"}
                   </Button>
                 </div>
               </div>
 
-              {/* Stats & Validation warning */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-                <div className="p-4 rounded-xl border border-slate-800 bg-slate-950">
-                  <p className="text-xs font-medium text-slate-400">Total Medicines Detected</p>
-                  <p className="text-2xl font-bold text-white">{stats.total}</p>
-                </div>
-                <div className="p-4 rounded-xl border border-emerald-500/30 bg-emerald-500/10">
-                  <p className="text-xs font-medium text-emerald-300">Medicines Ready to Commit</p>
-                  <p className="text-2xl font-bold text-emerald-400">{stats.ready}</p>
-                </div>
-                <div className="p-4 rounded-xl border border-amber-500/30 bg-amber-500/10">
-                  <p className="text-xs font-medium text-amber-300">Medicines Needing Review</p>
-                  <p className="text-2xl font-bold text-amber-400">{stats.reviewNeeded}</p>
-                </div>
-              </div>
-
-              {stats.reviewNeeded > 0 && (
-                <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 flex items-center gap-3 text-sm text-amber-200">
-                  <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0" />
-                  <span>
-                    <strong>Warning:</strong> {stats.reviewNeeded} item(s) are flagged as "Needs Review". You must correct missing fields or remove them before saving to database.
-                  </span>
+              {(stats.reviewNeeded > 0 ||
+                stats.unconfirmedReplaceCount > 0 ||
+                stats.unconfirmedPriceCount > 0) && (
+                <div className="p-4 rounded-xl border border-amber-500/40 bg-amber-500/10 flex items-start gap-3 text-sm text-amber-200">
+                  <AlertTriangle className="h-5 w-5 text-amber-400 shrink-0 mt-0.5" />
+                  <div className="space-y-1">
+                    {stats.reviewNeeded > 0 && (
+                      <p>
+                        <strong>{stats.reviewNeeded} item(s)</strong> still have missing required fields or low-confidence flags. Return to Review to complete them or save as <strong>Draft – Incomplete</strong>.
+                      </p>
+                    )}
+                    {stats.unconfirmedReplaceCount > 0 && (
+                      <p>
+                        <strong>{stats.unconfirmedReplaceCount} batch replacement(s)</strong> require your explicit confirmation checkbox in Review.
+                      </p>
+                    )}
+                    {stats.unconfirmedPriceCount > 0 && (
+                      <p>
+                        <strong>{stats.unconfirmedPriceCount} selling price change(s)</strong> require confirmation in Review.
+                      </p>
+                    )}
+                  </div>
                 </div>
               )}
 
-              {/* Readonly/Confirmation List */}
-              <div className="space-y-3">
-                <h3 className="text-sm font-semibold text-slate-300 uppercase tracking-wider">Batches to be Processed:</h3>
-                <div className="max-h-96 overflow-y-auto space-y-2 pr-1">
-                  {extractedItems.map((item, idx) => (
-                    <div key={item.tempId} className="flex flex-col sm:flex-row items-start sm:items-center justify-between gap-2 p-3 rounded-lg border border-slate-800 bg-slate-950 text-xs">
-                      <div>
-                        <span className="font-bold text-white text-sm">{idx + 1}. {item.drugName}</span>
-                        <div className="text-slate-400 mt-0.5 flex flex-wrap gap-x-4">
-                          <span>Category: <strong className="text-slate-200">{item.categoryLabel}</strong></span>
-                          <span>Batch: <strong className="text-slate-200">{item.batchNumber || "N/A"}</strong></span>
-                          <span>Expiry: <strong className="text-slate-200">{item.expiryDate || "N/A"}</strong></span>
+              {stats.expiredCount > 0 && (
+                <label className="flex items-start gap-2.5 p-4 rounded-xl border border-red-500/40 bg-red-500/10 text-sm text-red-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={allowExpiredConfirmed}
+                    onChange={(e) => setAllowExpiredConfirmed(e.target.checked)}
+                    className="mt-1"
+                  />
+                  <span>
+                    <strong>Warning:</strong> {stats.expiredCount} item(s) have an expired expiry date. Check this box to confirm you still intend to record them, or go back to Review to correct the dates.
+                  </span>
+                </label>
+              )}
+
+              <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+                {extractedItems
+                  .filter((i) => i.action !== "skip")
+                  .map((item, idx) => {
+                    const matched =
+                      item.candidateMatches.find((c) => c.batchId === item.selectedBatchId) ||
+                      item.candidateMatches[0];
+                    return (
+                      <div
+                        key={item.tempId}
+                        className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 rounded-lg border border-slate-800 bg-slate-950 text-xs"
+                      >
+                        <div>
+                          <span className="font-bold text-white text-sm">
+                            {idx + 1}. {item.drugName}
+                          </span>
+                          <div className="text-slate-400 mt-0.5 flex flex-wrap gap-x-4 gap-y-1">
+                            <span>
+                              Category:{" "}
+                              <strong className="text-slate-200">
+                                {getCategoryLabel(item.category)}
+                              </strong>
+                            </span>
+                            <span>
+                              Batch: <strong className="text-slate-200">{item.batchNumber || "—"}</strong>
+                            </span>
+                            <span>
+                              Expiry: <strong className="text-slate-200">{item.expiryDate || "—"}</strong>
+                            </span>
+                            {item.purchasePrice !== "" && (
+                              <span>
+                                Buy: <strong className="text-slate-200">{item.purchasePrice} ETB</strong>
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-3">
+                          <span className="text-slate-300 tabular-nums">
+                            {item.action === "add_to_batch" && matched ? (
+                              <>
+                                Stock: {matched.quantity} + {item.quantity} ={" "}
+                                <strong className="text-blue-300">
+                                  {matched.quantity + Number(item.quantity)}
+                                </strong>
+                              </>
+                            ) : (
+                              <>
+                                Qty: <strong>{item.quantity}</strong>
+                              </>
+                            )}
+                          </span>
+                          <span className="text-slate-300 tabular-nums">
+                            Sell: <strong>{item.sellingPrice} ETB</strong>
+                          </span>
+                          <Badge className="bg-teal-500/15 text-teal-300 border-teal-500/30">
+                            {item.action.replace(/_/g, " ")}
+                          </Badge>
                         </div>
                       </div>
-
-                      <div className="flex items-center gap-3 self-end sm:self-auto">
-                        <span className="text-slate-300">Qty: <strong>{item.quantity}</strong></span>
-                        <span className="text-slate-300">Price: <strong>{item.unitPrice} ETB</strong></span>
-
-                        {item.isExisting ? (
-                          <Badge className="bg-blue-500/20 text-blue-300 border-blue-500/30">Update Existing</Badge>
-                        ) : (
-                          <Badge className="bg-emerald-500/20 text-emerald-300 border-emerald-500/30">New Batch</Badge>
-                        )}
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                    );
+                  })}
               </div>
             </Card>
           )}
 
-          {/* STEP 6: SUMMARY PAGE */}
+          {/* STEP 6: SUMMARY */}
           {step === "summary" && summaryData && (
             <Card className="border-slate-800 bg-slate-900/70 p-8 text-center space-y-6">
               <div className="mx-auto h-16 w-16 rounded-full bg-emerald-500/20 text-emerald-400 flex items-center justify-center border border-emerald-500/40">
@@ -929,35 +1199,45 @@ function MedicineImportContent() {
               </div>
 
               <div>
-                <h2 className="text-2xl font-bold text-white">Import Completed Successfully</h2>
+                <h2 className="text-2xl font-bold text-white">Import Committed Atomically</h2>
                 <p className="text-sm text-slate-400 mt-1">
-                  Database changes have been committed and audit logs updated.
+                  Inventory, catalog, and audit logs have been updated in PostgreSQL.
                 </p>
               </div>
 
-              {/* Summary Metrics */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 max-w-2xl mx-auto text-left">
                 <div className="p-3 rounded-lg border border-emerald-500/30 bg-emerald-500/10">
-                  <p className="text-xs text-emerald-300 font-medium">Added New</p>
-                  <p className="text-xl font-bold text-emerald-400">{summaryData.added}</p>
+                  <p className="text-xs text-emerald-300 font-medium">New Batches / Items</p>
+                  <p className="text-xl font-bold text-emerald-400 tabular-nums">
+                    {summaryData.addedCount}
+                  </p>
                 </div>
                 <div className="p-3 rounded-lg border border-blue-500/30 bg-blue-500/10">
-                  <p className="text-xs text-blue-300 font-medium">Updated Existing</p>
-                  <p className="text-xl font-bold text-blue-400">{summaryData.updated}</p>
+                  <p className="text-xs text-blue-300 font-medium">Stock Incremented</p>
+                  <p className="text-xl font-bold text-blue-400 tabular-nums">
+                    {summaryData.updatedCount}
+                  </p>
+                </div>
+                <div className="p-3 rounded-lg border border-amber-500/30 bg-amber-500/10">
+                  <p className="text-xs text-amber-300 font-medium">Batches Replaced</p>
+                  <p className="text-xl font-bold text-amber-400 tabular-nums">
+                    {summaryData.replacedCount}
+                  </p>
                 </div>
                 <div className="p-3 rounded-lg border border-slate-700 bg-slate-950">
                   <p className="text-xs text-slate-400 font-medium">Skipped</p>
-                  <p className="text-xl font-bold text-slate-300">{summaryData.skipped}</p>
-                </div>
-                <div className="p-3 rounded-lg border border-red-500/30 bg-red-500/10">
-                  <p className="text-xs text-red-300 font-medium">Failed</p>
-                  <p className="text-xl font-bold text-red-400">{summaryData.failed}</p>
+                  <p className="text-xl font-bold text-slate-300 tabular-nums">
+                    {summaryData.skippedCount}
+                  </p>
                 </div>
               </div>
 
               <div className="pt-4 flex justify-center gap-3">
-                <Button onClick={() => setStep("upload")} className="bg-teal-600 hover:bg-teal-500 text-white font-semibold">
-                  Start Another Import
+                <Button
+                  onClick={handleResetScan}
+                  className="bg-teal-600 hover:bg-teal-500 text-white font-semibold"
+                >
+                  Start Another Scan
                 </Button>
                 <Link href="/inventory">
                   <Button variant="outline" className="border-slate-700 text-slate-300">
