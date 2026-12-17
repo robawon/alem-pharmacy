@@ -88,6 +88,11 @@ const DEFAULT_TABLE_COLUMNS: Record<keyof BackupDataTables, string[]> = {
     "category",
     "is_rx",
     "unit_price",
+    "purchase_price",
+    "brand_name",
+    "active_ingredient",
+    "manufacturer",
+    "barcode",
     "quantity",
     "in_stock",
     "image_url",
@@ -96,10 +101,19 @@ const DEFAULT_TABLE_COLUMNS: Record<keyof BackupDataTables, string[]> = {
   inventory: [
     "id",
     "drug_name",
+    "category",
     "batch_number",
     "expiry_date",
     "safety_threshold",
     "unit_price",
+    "purchase_price",
+    "generic_name",
+    "brand_name",
+    "strength",
+    "dosage_form",
+    "active_ingredient",
+    "manufacturer",
+    "barcode",
     "quantity",
     "quarantined",
     "created_at",
@@ -238,6 +252,7 @@ export function assertValidBackupFilename(filename: string): string {
   const base = path.basename(filename);
   if (
     base !== filename ||
+    base.toLowerCase().endsWith(".meta.json") ||
     !/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,160}\.(sql|json)$/i.test(base)
   ) {
     throw new Error("Invalid backup filename. Must end with .sql or .json.");
@@ -253,6 +268,52 @@ export function getBackupFilePath(filename: string): string {
     throw new Error("Invalid backup path.");
   }
   return resolved;
+}
+
+function getBackupMetaFilePath(filename: string): string {
+  const safeName = assertValidBackupFilename(filename);
+  const dir = path.resolve(getBackupsDirectory());
+  const resolved = path.resolve(dir, `${safeName}.meta.json`);
+  if (!resolved.startsWith(`${dir}${path.sep}`)) {
+    throw new Error("Invalid backup metadata path.");
+  }
+  return resolved;
+}
+
+export function decodeSqlBuffer(buffer: Buffer): string {
+  if (buffer.length >= 2 && buffer[0] === 0xff && buffer[1] === 0xfe) {
+    return buffer.subarray(2).toString("utf16le").replace(/^\uFEFF/, "");
+  }
+  if (buffer.length >= 2 && buffer[0] === 0xfe && buffer[1] === 0xff) {
+    const swapped = Buffer.allocUnsafe(buffer.length - 2 - ((buffer.length - 2) % 2));
+    for (let i = 2; i + 1 < buffer.length; i += 2) {
+      swapped[i - 2] = buffer[i + 1];
+      swapped[i - 1] = buffer[i];
+    }
+    return swapped.toString("utf16le").replace(/^\uFEFF/, "");
+  }
+  if (
+    buffer.length >= 3 &&
+    buffer[0] === 0xef &&
+    buffer[1] === 0xbb &&
+    buffer[2] === 0xbf
+  ) {
+    return buffer.subarray(3).toString("utf8");
+  }
+  // Heuristic for un-BOMmed UTF-16LE (common from PowerShell / Windows tools)
+  if (buffer.length >= 8 && buffer.length % 2 === 0) {
+    const sampleLen = Math.min(buffer.length, 64);
+    let oddNulls = 0;
+    let evenNonNulls = 0;
+    for (let i = 0; i < sampleLen; i += 2) {
+      if (buffer[i] !== 0) evenNonNulls += 1;
+      if (buffer[i + 1] === 0) oddNulls += 1;
+    }
+    if (evenNonNulls >= sampleLen / 4 && oddNulls >= sampleLen / 4) {
+      return buffer.toString("utf16le").replace(/^\uFEFF/, "");
+    }
+  }
+  return buffer.toString("utf8").replace(/^\uFEFF/, "");
 }
 
 export function computeBackupChecksum(data: BackupDataTables): string {
@@ -441,9 +502,16 @@ function unescapeCopyField(raw: string): string | null {
 
 function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
   const statements: string[] = [];
-  let current = "";
+  const chunks: string[] = [];
+  let chunkStart = 0;
   let i = 0;
   const len = sqlWithoutCopyBlocks.length;
+
+  const flushChunk = (end: number) => {
+    if (end > chunkStart) {
+      chunks.push(sqlWithoutCopyBlocks.slice(chunkStart, end));
+    }
+  };
 
   while (i < len) {
     const ch = sqlWithoutCopyBlocks[i];
@@ -451,44 +519,35 @@ function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
 
     // Line comment
     if (ch === "-" && next === "-") {
-      i += 2;
-      while (i < len && sqlWithoutCopyBlocks[i] !== "\n") i += 1;
-      current += " ";
+      flushChunk(i);
+      const nl = sqlWithoutCopyBlocks.indexOf("\n", i + 2);
+      i = nl === -1 ? len : nl + 1;
+      chunks.push(" ");
+      chunkStart = i;
       continue;
     }
 
     // Block comment
     if (ch === "/" && next === "*") {
-      i += 2;
-      while (
-        i + 1 < len &&
-        !(sqlWithoutCopyBlocks[i] === "*" && sqlWithoutCopyBlocks[i + 1] === "/")
-      ) {
-        i += 1;
-      }
-      i += 2;
-      current += " ";
+      flushChunk(i);
+      const closeIdx = sqlWithoutCopyBlocks.indexOf("*/", i + 2);
+      i = closeIdx === -1 ? len : closeIdx + 2;
+      chunks.push(" ");
+      chunkStart = i;
       continue;
     }
 
-    // E'...' or '...'
-    if (
-      (ch === "E" || ch === "e") &&
-      next === "'"
-    ) {
-      current += ch + next;
+    // E'...'
+    if ((ch === "E" || ch === "e") && next === "'") {
       i += 2;
       while (i < len) {
         const c = sqlWithoutCopyBlocks[i];
-        current += c;
-        if (c === "\\" && i + 1 < len) {
-          current += sqlWithoutCopyBlocks[i + 1];
+        if (c === "\\") {
           i += 2;
           continue;
         }
         if (c === "'") {
           if (i + 1 < len && sqlWithoutCopyBlocks[i + 1] === "'") {
-            current += "'";
             i += 2;
             continue;
           }
@@ -500,42 +559,40 @@ function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
       continue;
     }
 
+    // '...'
     if (ch === "'") {
-      current += ch;
       i += 1;
       while (i < len) {
-        const c = sqlWithoutCopyBlocks[i];
-        current += c;
-        if (c === "'") {
-          if (i + 1 < len && sqlWithoutCopyBlocks[i + 1] === "'") {
-            current += "'";
-            i += 2;
-            continue;
-          }
-          i += 1;
+        const closeQuote = sqlWithoutCopyBlocks.indexOf("'", i);
+        if (closeQuote === -1) {
+          i = len;
           break;
         }
-        i += 1;
+        if (closeQuote + 1 < len && sqlWithoutCopyBlocks[closeQuote + 1] === "'") {
+          i = closeQuote + 2;
+          continue;
+        }
+        i = closeQuote + 1;
+        break;
       }
       continue;
     }
 
+    // "..."
     if (ch === '"') {
-      current += ch;
       i += 1;
       while (i < len) {
-        const c = sqlWithoutCopyBlocks[i];
-        current += c;
-        if (c === '"') {
-          if (i + 1 < len && sqlWithoutCopyBlocks[i + 1] === '"') {
-            current += '"';
-            i += 2;
-            continue;
-          }
-          i += 1;
+        const closeQuote = sqlWithoutCopyBlocks.indexOf('"', i);
+        if (closeQuote === -1) {
+          i = len;
           break;
         }
-        i += 1;
+        if (closeQuote + 1 < len && sqlWithoutCopyBlocks[closeQuote + 1] === '"') {
+          i = closeQuote + 2;
+          continue;
+        }
+        i = closeQuote + 1;
+        break;
       }
       continue;
     }
@@ -543,13 +600,12 @@ function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
     // Dollar-quoted string $tag$...$tag$
     if (ch === "$") {
       const tagMatch = sqlWithoutCopyBlocks
-        .slice(i)
+        .slice(i, Math.min(len, i + 64))
         .match(/^\$([a-zA-Z0-9_]*)\$/);
       if (tagMatch) {
         const tag = tagMatch[0];
         const endIdx = sqlWithoutCopyBlocks.indexOf(tag, i + tag.length);
         if (endIdx !== -1) {
-          current += sqlWithoutCopyBlocks.slice(i, endIdx + tag.length);
           i = endIdx + tag.length;
           continue;
         }
@@ -557,20 +613,22 @@ function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
     }
 
     if (ch === ";") {
-      const trimmed = current.trim();
-      if (trimmed) {
-        statements.push(trimmed);
+      flushChunk(i);
+      const stmt = (chunks.length <= 1 ? (chunks[0] ?? "") : chunks.join("")).trim();
+      if (stmt) {
+        statements.push(stmt);
       }
-      current = "";
+      chunks.length = 0;
       i += 1;
+      chunkStart = i;
       continue;
     }
 
-    current += ch;
     i += 1;
   }
 
-  const tail = current.trim();
+  flushChunk(len);
+  const tail = (chunks.length <= 1 ? (chunks[0] ?? "") : chunks.join("")).trim();
   if (tail) {
     statements.push(tail);
   }
@@ -580,6 +638,7 @@ function splitSqlStatements(sqlWithoutCopyBlocks: string): string[] {
 function parseSqlValueExpression(
   input: string,
   startIndex: number,
+  depth = 0,
 ): { value: unknown; nextIndex: number } {
   const len = input.length;
   let i = startIndex;
@@ -588,14 +647,17 @@ function parseSqlValueExpression(
   const skipTypeCast = (idx: number): number => {
     let k = idx;
     while (k < len && /\s/.test(input[k])) k += 1;
-    if (k + 1 < len && input[k] === ":" && input[k + 1] === ":") {
+    while (k + 1 < len && input[k] === ":" && input[k + 1] === ":") {
       k += 2;
       while (k < len && !/[,)]/.test(input[k])) {
         if (input[k] === "(") {
-          while (k < len && input[k] !== ")") k += 1;
+          const close = input.indexOf(")", k + 1);
+          k = close === -1 ? len : close + 1;
+          continue;
         }
         k += 1;
       }
+      while (k < len && /\s/.test(input[k])) k += 1;
     }
     return k;
   };
@@ -607,72 +669,78 @@ function parseSqlValueExpression(
   // E'...'
   if ((input[i] === "E" || input[i] === "e") && input[i + 1] === "'") {
     i += 2;
-    let str = "";
+    const parts: string[] = [];
+    let segStart = i;
     while (i < len) {
       const c = input[i];
       if (c === "\\" && i + 1 < len) {
+        if (i > segStart) parts.push(input.slice(segStart, i));
         const next = input[i + 1];
         i += 2;
+        segStart = i;
         switch (next) {
           case "n":
-            str += "\n";
+            parts.push("\n");
             break;
           case "r":
-            str += "\r";
+            parts.push("\r");
             break;
           case "t":
-            str += "\t";
+            parts.push("\t");
             break;
           case "b":
-            str += "\b";
+            parts.push("\b");
             break;
           case "f":
-            str += "\f";
+            parts.push("\f");
             break;
           default:
-            str += next;
+            parts.push(next);
         }
         continue;
       }
       if (c === "'") {
+        if (i > segStart) parts.push(input.slice(segStart, i));
         if (i + 1 < len && input[i + 1] === "'") {
-          str += "'";
+          parts.push("'");
           i += 2;
+          segStart = i;
           continue;
         }
         i += 1;
         break;
       }
-      str += c;
       i += 1;
     }
-    return { value: str, nextIndex: skipTypeCast(i) };
+    return { value: parts.join(""), nextIndex: skipTypeCast(i) };
   }
 
   // '...'
   if (input[i] === "'") {
     i += 1;
-    let str = "";
+    const parts: string[] = [];
     while (i < len) {
-      const c = input[i];
-      if (c === "'") {
-        if (i + 1 < len && input[i + 1] === "'") {
-          str += "'";
-          i += 2;
-          continue;
-        }
-        i += 1;
+      const closeIdx = input.indexOf("'", i);
+      if (closeIdx === -1) {
+        parts.push(input.slice(i));
+        i = len;
         break;
       }
-      str += c;
-      i += 1;
+      parts.push(input.slice(i, closeIdx));
+      if (closeIdx + 1 < len && input[closeIdx + 1] === "'") {
+        parts.push("'");
+        i = closeIdx + 2;
+        continue;
+      }
+      i = closeIdx + 1;
+      break;
     }
-    return { value: str, nextIndex: skipTypeCast(i) };
+    return { value: parts.join(""), nextIndex: skipTypeCast(i) };
   }
 
   // $tag$...$tag$
   if (input[i] === "$") {
-    const tagMatch = input.slice(i).match(/^\$([a-zA-Z0-9_]*)\$/);
+    const tagMatch = input.slice(i, Math.min(len, i + 64)).match(/^\$([a-zA-Z0-9_]*)\$/);
     if (tagMatch) {
       const tag = tagMatch[0];
       const endIdx = input.indexOf(tag, i + tag.length);
@@ -687,19 +755,20 @@ function parseSqlValueExpression(
   }
 
   // ARRAY[...]
-  if (/^ARRAY\s*\[/i.test(input.slice(i))) {
+  if (depth < 16 && /^ARRAY\s*\[/i.test(input.slice(i, Math.min(len, i + 12)))) {
     const bracketPos = input.indexOf("[", i);
     let k = bracketPos + 1;
     const arr: unknown[] = [];
     while (k < len) {
       while (k < len && /\s/.test(input[k])) k += 1;
-      if (input[k] === "]") {
-        k += 1;
+      if (k >= len || input[k] === "]") {
+        if (k < len) k += 1;
         break;
       }
-      const parsed = parseSqlValueExpression(input, k);
+      const prevK = k;
+      const parsed = parseSqlValueExpression(input, k, depth + 1);
       arr.push(parsed.value);
-      k = parsed.nextIndex;
+      k = parsed.nextIndex > prevK ? parsed.nextIndex : prevK + 1;
       while (k < len && /\s/.test(input[k])) k += 1;
       if (input[k] === ",") {
         k += 1;
@@ -713,10 +782,41 @@ function parseSqlValueExpression(
     return { value: arr, nextIndex: skipTypeCast(k) };
   }
 
-  // Bare token (NULL, TRUE, FALSE, number, etc.)
+  // Bare token, number, boolean, NULL, or function call like now() / CAST(...)
   const tokenStart = i;
-  while (i < len && !/[,)]/.test(input[i])) {
-    if (input[i] === ":" && input[i + 1] === ":") break;
+  let parenDepth = 0;
+  while (i < len) {
+    const c = input[i];
+    if (c === "'") {
+      i += 1;
+      while (i < len) {
+        const q = input.indexOf("'", i);
+        if (q === -1) {
+          i = len;
+          break;
+        }
+        if (q + 1 < len && input[q + 1] === "'") {
+          i = q + 2;
+          continue;
+        }
+        i = q + 1;
+        break;
+      }
+      continue;
+    }
+    if (c === "(") {
+      parenDepth += 1;
+      i += 1;
+      continue;
+    }
+    if (c === ")") {
+      if (parenDepth === 0) break;
+      parenDepth -= 1;
+      i += 1;
+      continue;
+    }
+    if (c === "," && parenDepth === 0) break;
+    if (c === ":" && input[i + 1] === ":" && parenDepth === 0) break;
     i += 1;
   }
   const rawToken = input.slice(tokenStart, i).trim();
@@ -747,13 +847,15 @@ function parseValuesTuples(valuesClause: string): unknown[][] {
     const tuple: unknown[] = [];
     while (i < len) {
       while (i < len && /\s/.test(valuesClause[i])) i += 1;
+      if (i >= len) break;
       if (valuesClause[i] === ")") {
         i += 1;
         break;
       }
+      const prevI = i;
       const parsed = parseSqlValueExpression(valuesClause, i);
       tuple.push(parsed.value);
-      i = parsed.nextIndex;
+      i = parsed.nextIndex > prevI ? parsed.nextIndex : prevI + 1;
       while (i < len && /\s/.test(valuesClause[i])) i += 1;
       if (valuesClause[i] === ",") {
         i += 1;
@@ -904,33 +1006,220 @@ function normalizeRowForTable(
   return row;
 }
 
+function extractSqlHeaderMetadata(normalizedSql: string): Record<string, string> {
+  const headerMeta: Record<string, string> = {};
+  let pos = 0;
+  for (let lineIdx = 0; lineIdx < 40 && pos < normalizedSql.length; lineIdx += 1) {
+    const nl = normalizedSql.indexOf("\n", pos);
+    const line = (nl === -1 ? normalizedSql.slice(pos) : normalizedSql.slice(pos, nl)).trimEnd();
+    const match = line.match(/^--\s*([A-Za-z0-9_]+):\s*(.*)$/);
+    if (match) {
+      headerMeta[match[1].toLowerCase()] = match[2].trim();
+    }
+    if (nl === -1) break;
+    pos = nl + 1;
+  }
+  return headerMeta;
+}
+
+function countInsertTupleRows(valuesClause: string): number {
+  let count = 0;
+  let i = 0;
+  const len = valuesClause.length;
+  while (i < len) {
+    while (i < len && /[\s,]/.test(valuesClause[i])) i += 1;
+    if (i >= len || valuesClause[i] !== "(") break;
+    count += 1;
+    i += 1;
+    let depth = 1;
+    while (i < len && depth > 0) {
+      const ch = valuesClause[i];
+      if (ch === "'") {
+        i += 1;
+        while (i < len) {
+          if (valuesClause[i] === "\\" && i > 0 && (valuesClause[i - 1] === "E" || valuesClause[i - 1] === "e")) {
+            i += 2;
+            continue;
+          }
+          const q = valuesClause.indexOf("'", i);
+          if (q === -1) {
+            i = len;
+            break;
+          }
+          if (q + 1 < len && valuesClause[q + 1] === "'") {
+            i = q + 2;
+            continue;
+          }
+          i = q + 1;
+          break;
+        }
+        continue;
+      }
+      if (ch === "(") depth += 1;
+      else if (ch === ")") depth -= 1;
+      i += 1;
+    }
+  }
+  return count;
+}
+
+export function inspectSqlBackupSummary(
+  rawSql: string,
+  options?: {
+    sourceOverride?: "generated" | "uploaded";
+    notesOverride?: string;
+    actorEmail?: string;
+    actorName?: string;
+  },
+): Omit<BackupSummary, "filename" | "sizeBytes"> {
+  if (rawSql.includes("\0")) {
+    throw new Error("Backup .sql file cannot contain binary null bytes.");
+  }
+
+  const normalized = rawSql.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
+  const headerMeta = extractSqlHeaderMetadata(normalized);
+  const tableSet = new Set<string>(BACKUP_TABLES);
+  const counts: Record<keyof BackupDataTables, number> = {
+    catalog_items: 0,
+    inventory: 0,
+    prescriptions: 0,
+    uploaded_prescriptions: 0,
+    customer_orders: 0,
+    pharmacy_orders: 0,
+    completed_sales: 0,
+    staff_profiles: 0,
+    audit_logs: 0,
+  };
+  let recognizedTableStatements = 0;
+
+  // Lightweight single-pass line scan for COPY blocks while collecting non-COPY SQL slices
+  const nonCopyChunks: string[] = [];
+  let nonCopyStart = 0;
+  let pos = 0;
+  const len = normalized.length;
+
+  while (pos < len) {
+    const nl = normalized.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = normalized.slice(pos, lineEnd);
+
+    // Strip psql meta-commands like \restrict / \unrestrict / \connect
+    if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
+      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      pos = nl === -1 ? len : nl + 1;
+      nonCopyStart = pos;
+      continue;
+    }
+
+    const copyMatch = line.match(
+      /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
+    );
+    if (copyMatch) {
+      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      const tableName = stripIdentifierQuotes(copyMatch[1]);
+      const isSupportedTable = tableSet.has(tableName);
+      if (isSupportedTable) recognizedTableStatements += 1;
+
+      pos = nl === -1 ? len : nl + 1;
+      while (pos < len) {
+        const nextNl = normalized.indexOf("\n", pos);
+        const dataEnd = nextNl === -1 ? len : nextNl;
+        const dataLine = normalized.slice(pos, dataEnd);
+        pos = nextNl === -1 ? len : nextNl + 1;
+        if (dataLine.trim() === "\\.") break;
+        if (isSupportedTable && dataLine !== "") {
+          counts[tableName as keyof BackupDataTables] += 1;
+        }
+      }
+      nonCopyStart = pos;
+      continue;
+    }
+
+    pos = nl === -1 ? len : nl + 1;
+  }
+  if (nonCopyStart < len) {
+    nonCopyChunks.push(normalized.slice(nonCopyStart));
+  }
+
+  const nonCopySql = nonCopyChunks.length <= 1 ? (nonCopyChunks[0] ?? "") : nonCopyChunks.join("");
+  const statements = splitSqlStatements(nonCopySql);
+  for (const stmt of statements) {
+    const insertMatch = stmt.match(
+      /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+    );
+    if (!insertMatch) continue;
+    const tableName = stripIdentifierQuotes(insertMatch[1]);
+    if (!tableSet.has(tableName)) continue;
+    recognizedTableStatements += 1;
+    counts[tableName as keyof BackupDataTables] += countInsertTupleRows(insertMatch[3]);
+  }
+
+  const isAlemSqlHeader = (headerMeta.format ?? "").startsWith(SQL_BACKUP_HEADER);
+  const totalRecords = Object.values(counts).reduce((sum, n) => sum + n, 0);
+
+  if (!isAlemSqlHeader && recognizedTableStatements === 0 && totalRecords === 0) {
+    throw new Error(
+      "SQL file does not contain any recognized Alem Pharmacy table data (INSERT INTO or COPY statements).",
+    );
+  }
+
+  return {
+    fileFormat: "sql",
+    createdAt: headerMeta.createdat || new Date().toISOString(),
+    createdBy: {
+      id: headerMeta.createdbyid || "sql-import",
+      email: options?.actorEmail || headerMeta.createdbyemail || "sql-backup",
+      name: options?.actorName || headerMeta.createdbyname || "SQL Backup",
+    },
+    notes: options?.notesOverride || headerMeta.notes || undefined,
+    source:
+      options?.sourceOverride ??
+      (headerMeta.source === "uploaded"
+        ? "uploaded"
+        : !isAlemSqlHeader && !headerMeta.createdbyid
+          ? "uploaded"
+          : "generated"),
+    checksum: headerMeta.datachecksum || computeTextChecksum(rawSql),
+    totalRecords,
+    counts,
+  };
+}
+
 export function parseSqlBackup(rawSql: string): BackupArchive {
   if (rawSql.includes("\0")) {
     throw new Error("Backup .sql file cannot contain binary null bytes.");
   }
 
   const normalized = rawSql.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const headerMeta: Record<string, string> = {};
-  for (const line of normalized.split("\n").slice(0, 40)) {
-    const match = line.match(/^--\s*([A-Za-z0-9_]+):\s*(.*)$/);
-    if (match) {
-      headerMeta[match[1].toLowerCase()] = match[2].trim();
-    }
-  }
+  const headerMeta = extractSqlHeaderMetadata(normalized);
 
   const data = createEmptyTables();
   const tableSet = new Set<string>(BACKUP_TABLES);
   let recognizedTableStatements = 0;
 
   // 1. Extract COPY ... FROM stdin; blocks first before stripping comments
-  const lines = normalized.split("\n");
-  const nonCopyLines: string[] = [];
-  for (let idx = 0; idx < lines.length; idx += 1) {
-    const line = lines[idx];
+  const nonCopyChunks: string[] = [];
+  let nonCopyStart = 0;
+  let pos = 0;
+  const len = normalized.length;
+
+  while (pos < len) {
+    const nl = normalized.indexOf("\n", pos);
+    const lineEnd = nl === -1 ? len : nl;
+    const line = normalized.slice(pos, lineEnd);
+
+    if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
+      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      pos = nl === -1 ? len : nl + 1;
+      nonCopyStart = pos;
+      continue;
+    }
+
     const copyMatch = line.match(
       /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
     );
     if (copyMatch) {
+      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
       const tableName = stripIdentifierQuotes(copyMatch[1]);
       const cols = copyMatch[2]
         ? copyMatch[2].split(",").map(stripIdentifierQuotes)
@@ -940,9 +1229,13 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
       const isSupportedTable = tableSet.has(tableName);
       if (isSupportedTable) recognizedTableStatements += 1;
 
-      idx += 1;
-      while (idx < lines.length && lines[idx] !== "\\.") {
-        const dataLine = lines[idx];
+      pos = nl === -1 ? len : nl + 1;
+      while (pos < len) {
+        const nextNl = normalized.indexOf("\n", pos);
+        const dataEnd = nextNl === -1 ? len : nextNl;
+        const dataLine = normalized.slice(pos, dataEnd);
+        pos = nextNl === -1 ? len : nextNl + 1;
+        if (dataLine.trim() === "\\.") break;
         if (isSupportedTable && dataLine !== "") {
           const fields = dataLine.split("\t");
           const rowObj: Record<string, unknown> = {};
@@ -952,15 +1245,20 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
           const typedTable = tableName as keyof BackupDataTables;
           data[typedTable].push(normalizeRowForTable(typedTable, rowObj));
         }
-        idx += 1;
       }
+      nonCopyStart = pos;
       continue;
     }
-    nonCopyLines.push(line);
+
+    pos = nl === -1 ? len : nl + 1;
+  }
+  if (nonCopyStart < len) {
+    nonCopyChunks.push(normalized.slice(nonCopyStart));
   }
 
   // 2. Parse INSERT INTO statements
-  const statements = splitSqlStatements(nonCopyLines.join("\n"));
+  const nonCopySql = nonCopyChunks.length <= 1 ? (nonCopyChunks[0] ?? "") : nonCopyChunks.join("");
+  const statements = splitSqlStatements(nonCopySql);
   for (const stmt of statements) {
     const insertMatch = stmt.match(
       /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
@@ -1092,6 +1390,15 @@ function summarizeArchive(
   };
 }
 
+async function writeBackupMetaSidecar(summary: BackupSummary): Promise<void> {
+  try {
+    const metaPath = getBackupMetaFilePath(summary.filename);
+    await writeFile(metaPath, JSON.stringify(summary), { encoding: "utf8" });
+  } catch (err) {
+    console.warn("Unable to write backup sidecar metadata:", err);
+  }
+}
+
 export async function listBackupSummaries(): Promise<BackupSummary[]> {
   const dir = getBackupsDirectory();
   await mkdir(dir, { recursive: true });
@@ -1100,27 +1407,52 @@ export async function listBackupSummaries(): Promise<BackupSummary[]> {
 
   for (const entry of entries) {
     const lower = entry.toLowerCase();
+    if (lower.endsWith(".meta.json")) continue;
     if (!lower.endsWith(".sql") && !lower.endsWith(".json")) continue;
     try {
       const filepath = getBackupFilePath(entry);
-      const [fileStat, rawText] = await Promise.all([
-        stat(filepath),
-        readFile(filepath, "utf8"),
-      ]);
+      const fileStat = await stat(filepath);
+
+      const metaPath = getBackupMetaFilePath(entry);
+      try {
+        const cachedRaw = await readFile(metaPath, "utf8");
+        const cached = JSON.parse(cachedRaw) as BackupSummary;
+        if (
+          cached &&
+          cached.filename === entry &&
+          cached.sizeBytes === fileStat.size &&
+          typeof cached.totalRecords === "number"
+        ) {
+          summaries.push(cached);
+          continue;
+        }
+      } catch {
+        // Sidecar missing or stale — inspect once and regenerate
+      }
+
+      const rawText = await readFile(filepath, "utf8");
       const format = getBackupFileFormat(entry);
-      const archive =
-        format === "sql"
-          ? parseSqlBackup(rawText)
-          : validateBackupArchive(JSON.parse(rawText));
-      summaries.push(
-        summarizeArchive(
+      let summary: BackupSummary;
+      if (format === "sql") {
+        const inspected = inspectSqlBackupSummary(rawText);
+        summary = {
+          ...inspected,
+          filename: entry,
+          sizeBytes: fileStat.size,
+        };
+      } else {
+        const archive = validateBackupArchive(JSON.parse(rawText));
+        summary = summarizeArchive(
           entry,
           format,
           archive,
           fileStat.size,
-          archive.source ?? (format === "sql" && archive.createdBy.id === "sql-import" ? "uploaded" : undefined),
-        ),
-      );
+          archive.source,
+        );
+      }
+
+      summaries.push(summary);
+      await writeBackupMetaSidecar(summary);
     } catch {
       // Skip invalid/corrupt non-backup files
     }
@@ -1229,43 +1561,51 @@ export async function createAndSaveBackup(
       console.warn("Audit log for backup creation failed:", err);
     });
 
-  return summarizeArchive(
+  const summary = summarizeArchive(
     filename,
     ext,
     archive,
     Buffer.byteLength(serialized, "utf8"),
   );
+  await writeBackupMetaSidecar(summary);
+  return summary;
 }
 
-export async function saveUploadedBackupFile(
-  file: File,
+export async function saveUploadedBackupPayload(
+  input: {
+    filename: string;
+    sizeBytes: number;
+    buffer: Buffer;
+  },
   actor: { id: string; email: string; name: string; role: string },
   notes?: string,
 ): Promise<BackupSummary> {
-  if (file.size <= 0 || file.size > MAX_BACKUP_UPLOAD_BYTES) {
+  if (input.sizeBytes <= 0 || input.sizeBytes > MAX_BACKUP_UPLOAD_BYTES) {
     throw new Error("Backup file must be between 1 byte and 25 MB.");
   }
 
-  const lowerName = file.name.toLowerCase();
+  const lowerName = input.filename.toLowerCase();
   const isSql = lowerName.endsWith(".sql");
   const isJson = lowerName.endsWith(".json");
   if (!isSql && !isJson) {
     throw new Error("Only .sql or .json backup files are supported.");
   }
 
-  const rawText = await file.text();
   const cleanNotes = notes?.trim() ? notes.trim().slice(0, 200) : undefined;
-  let storedArchive: BackupArchive;
   let serialized: string;
+  let summaryWithoutMeta: Omit<BackupSummary, "filename" | "sizeBytes">;
 
   if (isSql) {
-    const parsedSql = parseSqlBackup(rawText);
-    storedArchive = {
-      ...parsedSql,
-      source: "uploaded",
-      ...(cleanNotes ? { notes: cleanNotes } : {}),
-    };
+    const rawText = decodeSqlBuffer(input.buffer);
     const isAlemHeader = rawText.includes(SQL_BACKUP_HEADER);
+    const inspected = inspectSqlBackupSummary(rawText, {
+      sourceOverride: "uploaded",
+      notesOverride: cleanNotes,
+      actorEmail: isAlemHeader ? undefined : actor.email,
+      actorName: isAlemHeader ? undefined : actor.name,
+    });
+    summaryWithoutMeta = inspected;
+
     if (isAlemHeader) {
       serialized = rawText;
     } else {
@@ -1280,6 +1620,7 @@ export async function saveUploadedBackupFile(
         rawText;
     }
   } else {
+    const rawText = input.buffer.toString("utf8").replace(/^\uFEFF/, "");
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
@@ -1287,7 +1628,7 @@ export async function saveUploadedBackupFile(
       throw new Error("Uploaded .json file is not valid JSON.");
     }
     const validated = validateBackupArchive(parsed);
-    storedArchive = {
+    const storedArchive: BackupArchive = {
       ...validated,
       source: "uploaded",
       ...(cleanNotes || validated.notes
@@ -1295,10 +1636,24 @@ export async function saveUploadedBackupFile(
         : {}),
     };
     serialized = JSON.stringify(storedArchive, null, 2);
+    const totalRecords = Object.values(storedArchive.counts).reduce(
+      (s, n) => s + n,
+      0,
+    );
+    summaryWithoutMeta = {
+      fileFormat: "json",
+      createdAt: storedArchive.createdAt,
+      createdBy: storedArchive.createdBy,
+      notes: storedArchive.notes,
+      source: "uploaded",
+      checksum: storedArchive.checksum,
+      totalRecords,
+      counts: storedArchive.counts,
+    };
   }
 
   const ext: BackupFileFormat = isSql ? "sql" : "json";
-  const baseSlug = file.name
+  const baseSlug = input.filename
     .replace(/\.(sql|json)$/i, "")
     .replace(/[^a-zA-Z0-9._-]+/g, "-")
     .replace(/^-+|-+$/g, "")
@@ -1311,17 +1666,20 @@ export async function saveUploadedBackupFile(
   const filepath = getBackupFilePath(filename);
   await writeFile(filepath, serialized, { encoding: "utf8", flag: "wx" });
 
-  const totalRecords = Object.values(storedArchive.counts).reduce(
-    (s, n) => s + n,
-    0,
-  );
+  const summary: BackupSummary = {
+    ...summaryWithoutMeta,
+    filename,
+    sizeBytes: Buffer.byteLength(serialized, "utf8"),
+  };
+  await writeBackupMetaSidecar(summary);
+
   await prisma.audit_logs
     .create({
       data: {
         action_type: "BACKUP_UPLOADED",
         user_id: actor.id,
         user_role: actor.role,
-        payload_delta: `Added ${ext.toUpperCase()} backup file ${filename} to site (${totalRecords} records)`,
+        payload_delta: `Added ${ext.toUpperCase()} backup file ${filename} to site (${summary.totalRecords} records)`,
         performed_by: isUuid(actor.id) ? actor.id : null,
         table_name: "backups",
       },
@@ -1330,12 +1688,23 @@ export async function saveUploadedBackupFile(
       console.warn("Audit log for backup upload failed:", err);
     });
 
-  return summarizeArchive(
-    filename,
-    ext,
-    storedArchive,
-    Buffer.byteLength(serialized, "utf8"),
-    "uploaded",
+  return summary;
+}
+
+export async function saveUploadedBackupFile(
+  file: File,
+  actor: { id: string; email: string; name: string; role: string },
+  notes?: string,
+): Promise<BackupSummary> {
+  const buffer = Buffer.from(await file.arrayBuffer());
+  return saveUploadedBackupPayload(
+    {
+      filename: file.name,
+      sizeBytes: buffer.byteLength || file.size,
+      buffer,
+    },
+    actor,
+    notes,
   );
 }
 
@@ -1371,6 +1740,7 @@ export async function deleteBackupFile(
 ): Promise<void> {
   const filepath = getBackupFilePath(filename);
   await unlink(filepath);
+  await unlink(getBackupMetaFilePath(filename)).catch(() => {});
   await prisma.audit_logs
     .create({
       data: {
@@ -1387,6 +1757,26 @@ export async function deleteBackupFile(
     });
 }
 
+async function runInChunks<T>(
+  items: T[],
+  chunkSize: number,
+  fn: (item: T) => Promise<unknown>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += chunkSize) {
+    await Promise.all(items.slice(i, i + chunkSize).map(fn));
+  }
+}
+
+async function createManyInChunks<T>(
+  items: T[],
+  chunkSize: number,
+  fn: (chunk: T[]) => Promise<unknown>,
+): Promise<void> {
+  for (let i = 0; i < items.length; i += chunkSize) {
+    await fn(items.slice(i, i + chunkSize));
+  }
+}
+
 export async function restoreFromBackupFile(
   filename: string,
   actor: { id: string; role: string },
@@ -1396,9 +1786,26 @@ export async function restoreFromBackupFile(
 
   await prisma.$transaction(async (tx) => {
     const staffIdMap = new Map<string, string>();
-    const existingStaffRows = await tx.staff_profiles.findMany({
-      select: { id: true, email: true },
-    });
+    const [
+      existingStaffRows,
+      existingCatalogRows,
+      existingInventoryRows,
+      existingPrescriptionRows,
+      existingUploadedPrescriptionRows,
+      existingCustomerOrderRows,
+      existingPharmacyOrderRows,
+      existingCompletedSaleRows,
+    ] = await Promise.all([
+      tx.staff_profiles.findMany({ select: { id: true, email: true } }),
+      tx.catalog_items.findMany({ select: { id: true } }),
+      tx.inventory.findMany({ select: { id: true } }),
+      tx.prescriptions.findMany({ select: { id: true } }),
+      tx.uploaded_prescriptions.findMany({ select: { id: true } }),
+      tx.customer_orders.findMany({ select: { id: true } }),
+      tx.pharmacy_orders.findMany({ select: { id: true } }),
+      tx.completed_sales.findMany({ select: { id: true } }),
+    ]);
+
     const knownStaffIds = new Set(existingStaffRows.map((s) => s.id));
     const existingStaffByEmail = new Map(
       existingStaffRows.map((s) => [s.email.trim().toLowerCase(), s.id]),
@@ -1450,73 +1857,120 @@ export async function restoreFromBackupFile(
       }
     }
 
-    for (const raw of data.catalog_items) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      await tx.catalog_items.upsert({
-        where: { id },
-        create: {
-          id,
+    // 1. catalog_items
+    {
+      const existingSet = new Set(existingCatalogRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.catalog_items) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const base = {
           drug_name: String(raw.drug_name ?? ""),
           generic_name: String(raw.generic_name ?? ""),
           dosage: String(raw.dosage ?? ""),
           category: String(raw.category ?? "otc"),
           is_rx: Boolean(raw.is_rx),
           unit_price: Number(raw.unit_price ?? 0),
+          purchase_price:
+            raw.purchase_price !== null && raw.purchase_price !== undefined
+              ? Number(raw.purchase_price)
+              : null,
+          brand_name: raw.brand_name ? String(raw.brand_name) : null,
+          active_ingredient: raw.active_ingredient
+            ? String(raw.active_ingredient)
+            : null,
+          manufacturer: raw.manufacturer ? String(raw.manufacturer) : null,
+          barcode: raw.barcode ? String(raw.barcode) : null,
           quantity: Number(raw.quantity ?? 0),
           in_stock: Boolean(raw.in_stock),
           image_url: raw.image_url ? String(raw.image_url) : null,
-          created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-        },
-        update: {
-          drug_name: String(raw.drug_name ?? ""),
-          generic_name: String(raw.generic_name ?? ""),
-          dosage: String(raw.dosage ?? ""),
-          category: String(raw.category ?? "otc"),
-          is_rx: Boolean(raw.is_rx),
-          unit_price: Number(raw.unit_price ?? 0),
-          quantity: Number(raw.quantity ?? 0),
-          in_stock: Boolean(raw.in_stock),
-          image_url: raw.image_url ? String(raw.image_url) : null,
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.catalog_items.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.catalog_items.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.inventory) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      await tx.inventory.upsert({
-        where: { id },
-        create: {
-          id,
+    // 2. inventory
+    {
+      const existingSet = new Set(existingInventoryRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.inventory) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const base = {
           drug_name: String(raw.drug_name ?? ""),
+          category: raw.category ? String(raw.category) : null,
           batch_number: String(raw.batch_number ?? ""),
           expiry_date: raw.expiry_date ? new Date(String(raw.expiry_date)) : new Date(),
           safety_threshold: Number(raw.safety_threshold ?? 50),
           unit_price: Number(raw.unit_price ?? 0),
+          purchase_price:
+            raw.purchase_price !== null && raw.purchase_price !== undefined
+              ? Number(raw.purchase_price)
+              : null,
+          generic_name: raw.generic_name ? String(raw.generic_name) : null,
+          brand_name: raw.brand_name ? String(raw.brand_name) : null,
+          strength: raw.strength ? String(raw.strength) : null,
+          dosage_form: raw.dosage_form ? String(raw.dosage_form) : null,
+          active_ingredient: raw.active_ingredient
+            ? String(raw.active_ingredient)
+            : null,
+          manufacturer: raw.manufacturer ? String(raw.manufacturer) : null,
+          barcode: raw.barcode ? String(raw.barcode) : null,
           quantity: Number(raw.quantity ?? 0),
           quarantined: Boolean(raw.quarantined),
-          created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-        },
-        update: {
-          drug_name: String(raw.drug_name ?? ""),
-          batch_number: String(raw.batch_number ?? ""),
-          expiry_date: raw.expiry_date ? new Date(String(raw.expiry_date)) : new Date(),
-          safety_threshold: Number(raw.safety_threshold ?? 50),
-          unit_price: Number(raw.unit_price ?? 0),
-          quantity: Number(raw.quantity ?? 0),
-          quarantined: Boolean(raw.quarantined),
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.inventory.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.inventory.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.prescriptions) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      await tx.prescriptions.upsert({
-        where: { id },
-        create: {
-          id,
+    // 3. prescriptions
+    {
+      const existingSet = new Set(existingPrescriptionRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.prescriptions) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const base = {
           patient_name: String(raw.patient_name ?? ""),
           doctor_name: String(raw.doctor_name ?? ""),
           patient_history: Array.isArray(raw.patient_history)
@@ -1529,50 +1983,42 @@ export async function restoreFromBackupFile(
           conflict_warning: raw.conflict_warning ? String(raw.conflict_warning) : null,
           status: String(raw.status ?? "pending"),
           rejection_reason: raw.rejection_reason ? String(raw.rejection_reason) : null,
-          created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
           verified_at: raw.verified_at ? new Date(String(raw.verified_at)) : null,
           rejected_at: raw.rejected_at ? new Date(String(raw.rejected_at)) : null,
-        },
-        update: {
-          patient_name: String(raw.patient_name ?? ""),
-          doctor_name: String(raw.doctor_name ?? ""),
-          patient_history: Array.isArray(raw.patient_history)
-            ? raw.patient_history.map(String)
-            : [],
-          drug_name: String(raw.drug_name ?? ""),
-          batch_id: raw.batch_id ? String(raw.batch_id) : null,
-          dosage: String(raw.dosage ?? ""),
-          prescription_text: String(raw.prescription_text ?? ""),
-          conflict_warning: raw.conflict_warning ? String(raw.conflict_warning) : null,
-          status: String(raw.status ?? "pending"),
-          rejection_reason: raw.rejection_reason ? String(raw.rejection_reason) : null,
-          verified_at: raw.verified_at ? new Date(String(raw.verified_at)) : null,
-          rejected_at: raw.rejected_at ? new Date(String(raw.rejected_at)) : null,
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.prescriptions.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.prescriptions.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.uploaded_prescriptions) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      const mappedUserId = raw.user_id
-        ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
-        : null;
-      await tx.uploaded_prescriptions.upsert({
-        where: { id },
-        create: {
-          id,
-          file_name: String(raw.file_name ?? ""),
-          file_url: raw.file_url ? String(raw.file_url) : null,
-          doctor_name: String(raw.doctor_name ?? ""),
-          target_drug_name: raw.target_drug_name ? String(raw.target_drug_name) : null,
-          patient_notes: raw.patient_notes ? String(raw.patient_notes) : null,
-          status: String(raw.status ?? "pending_review"),
-          uploaded_at: raw.uploaded_at ? new Date(String(raw.uploaded_at)) : new Date(),
-          user_id: mappedUserId,
-          requested_quantity: Number(raw.requested_quantity ?? 1),
-        },
-        update: {
+    // 4. uploaded_prescriptions
+    {
+      const existingSet = new Set(existingUploadedPrescriptionRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.uploaded_prescriptions) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const mappedUserId = raw.user_id
+          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
+          : null;
+        const base = {
           file_name: String(raw.file_name ?? ""),
           file_url: raw.file_url ? String(raw.file_url) : null,
           doctor_name: String(raw.doctor_name ?? ""),
@@ -1581,25 +2027,44 @@ export async function restoreFromBackupFile(
           status: String(raw.status ?? "pending_review"),
           user_id: mappedUserId,
           requested_quantity: Number(raw.requested_quantity ?? 1),
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            uploaded_at: raw.uploaded_at ? new Date(String(raw.uploaded_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.uploaded_prescriptions.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.uploaded_prescriptions.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.customer_orders) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      const mappedUserId = raw.user_id
-        ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
-        : null;
-      await tx.customer_orders.upsert({
-        where: { id },
-        create: {
-          id,
+    // 5. customer_orders
+    {
+      const existingSet = new Set(existingCustomerOrderRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.customer_orders) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const mappedUserId = raw.user_id
+          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
+          : null;
+        const base = {
           patient_name: String(raw.patient_name ?? ""),
           items: Array.isArray(raw.items) ? raw.items.map(String) : [],
           is_rx: Boolean(raw.is_rx),
           status: String(raw.status ?? "placed"),
-          created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
           updated_at: raw.updated_at ? new Date(String(raw.updated_at)) : new Date(),
           pickup_ready: Boolean(raw.pickup_ready),
           contact_full_name: raw.contact_full_name ? String(raw.contact_full_name) : null,
@@ -1615,53 +2080,37 @@ export async function restoreFromBackupFile(
             : null,
           user_id: mappedUserId,
           pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        },
-        update: {
-          patient_name: String(raw.patient_name ?? ""),
-          items: Array.isArray(raw.items) ? raw.items.map(String) : [],
-          is_rx: Boolean(raw.is_rx),
-          status: String(raw.status ?? "placed"),
-          updated_at: raw.updated_at ? new Date(String(raw.updated_at)) : new Date(),
-          pickup_ready: Boolean(raw.pickup_ready),
-          contact_full_name: raw.contact_full_name ? String(raw.contact_full_name) : null,
-          contact_phone: raw.contact_phone ? String(raw.contact_phone) : null,
-          contact_email: raw.contact_email ? String(raw.contact_email) : null,
-          contact_address: raw.contact_address ? String(raw.contact_address) : null,
-          contact_notes: raw.contact_notes ? String(raw.contact_notes) : null,
-          prescription_file_name: raw.prescription_file_name
-            ? String(raw.prescription_file_name)
-            : null,
-          prescription_notes: raw.prescription_notes
-            ? String(raw.prescription_notes)
-            : null,
-          user_id: mappedUserId,
-          pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.customer_orders.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.customer_orders.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.pharmacy_orders) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
-      await tx.pharmacy_orders.upsert({
-        where: { id },
-        create: {
-          id,
-          patient_name: String(raw.patient_name ?? ""),
-          items: (raw.items ?? []) as any,
-          subtotal: Number(raw.subtotal ?? 0),
-          tax: Number(raw.tax ?? 0),
-          total: Number(raw.total ?? 0),
-          status: String(raw.status ?? "pending_cashier"),
-          created_by: raw.created_by ? String(raw.created_by) : null,
-          created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          received_by: raw.received_by ? String(raw.received_by) : null,
-          received_at: raw.received_at ? new Date(String(raw.received_at)) : null,
-          completed_at: raw.completed_at ? new Date(String(raw.completed_at)) : null,
-          sale_id: raw.sale_id ? String(raw.sale_id) : null,
-          pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        },
-        update: {
+    // 6. pharmacy_orders
+    {
+      const existingSet = new Set(existingPharmacyOrderRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.pharmacy_orders) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const base = {
           patient_name: String(raw.patient_name ?? ""),
           items: (raw.items ?? []) as any,
           subtotal: Number(raw.subtotal ?? 0),
@@ -1674,43 +2123,47 @@ export async function restoreFromBackupFile(
           completed_at: raw.completed_at ? new Date(String(raw.completed_at)) : null,
           sale_id: raw.sale_id ? String(raw.sale_id) : null,
           pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({ id, data: base });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.pharmacy_orders.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.pharmacy_orders.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
-    for (const raw of data.completed_sales) {
-      const id = String(raw.id ?? "");
-      if (!id) continue;
+    // 7. completed_sales
+    {
+      const existingSet = new Set(existingCompletedSaleRows.map((r) => r.id));
+      const deduped = new Map<string, Record<string, unknown>>();
+      for (const raw of data.completed_sales) {
+        const id = String(raw.id ?? "");
+        if (id) deduped.set(id, raw);
+      }
       const resolveStaffFk = (rawStaffId: unknown): string | null => {
         if (!rawStaffId) return null;
         const s = String(rawStaffId);
         const mapped = staffIdMap.get(s) ?? s;
         return knownStaffIds.has(mapped) ? mapped : null;
       };
-      const salespersonId = resolveStaffFk(raw.salesperson_id);
-      const cashierId = resolveStaffFk(raw.cashier_id);
-
-      await tx.completed_sales.upsert({
-        where: { id },
-        create: {
-          id,
+      const toCreate: any[] = [];
+      const toUpdate: Array<{ id: string; data: any }> = [];
+      for (const [id, raw] of deduped) {
+        const salespersonId = resolveStaffFk(raw.salesperson_id);
+        const cashierId = resolveStaffFk(raw.cashier_id);
+        const base = {
           items: (raw.items ?? []) as any,
           subtotal: Number(raw.subtotal ?? 0),
-          discount: (raw.discount ?? null) as any,
-          discount_amount: Number(raw.discount_amount ?? 0),
-          tax: Number(raw.tax ?? 0),
-          total: Number(raw.total ?? 0),
-          payment_method: String(raw.payment_method ?? "cash"),
-          amount_tendered: Number(raw.amount_tendered ?? 0),
-          change_due: Number(raw.change_due ?? 0),
-          timestamp: raw.timestamp ? new Date(String(raw.timestamp)) : new Date(),
-          salesperson_id: salespersonId,
-          cashier_id: cashierId,
-        },
-        update: {
-          items: (raw.items ?? []) as any,
-          subtotal: Number(raw.subtotal ?? 0),
-          discount: (raw.discount ?? null) as any,
           discount_amount: Number(raw.discount_amount ?? 0),
           tax: Number(raw.tax ?? 0),
           total: Number(raw.total ?? 0),
@@ -1719,8 +2172,32 @@ export async function restoreFromBackupFile(
           change_due: Number(raw.change_due ?? 0),
           salesperson_id: salespersonId,
           cashier_id: cashierId,
-        },
-      });
+        };
+        if (existingSet.has(id)) {
+          toUpdate.push({
+            id,
+            data: {
+              ...base,
+              discount: (raw.discount ?? null) as any,
+            },
+          });
+        } else {
+          toCreate.push({
+            id,
+            ...base,
+            ...(raw.discount !== null && raw.discount !== undefined
+              ? { discount: raw.discount as any }
+              : {}),
+            timestamp: raw.timestamp ? new Date(String(raw.timestamp)) : new Date(),
+          });
+        }
+      }
+      await createManyInChunks(toCreate, 500, (chunk) =>
+        tx.completed_sales.createMany({ data: chunk, skipDuplicates: true }),
+      );
+      await runInChunks(toUpdate, 20, (item) =>
+        tx.completed_sales.update({ where: { id: item.id }, data: item.data }),
+      );
     }
 
     await tx.audit_logs.create({
@@ -1733,7 +2210,7 @@ export async function restoreFromBackupFile(
         table_name: "backups",
       },
     });
-  });
+  }, { maxWait: 15000, timeout: 120000 });
 
   return { restoredCounts: archive.counts };
 }

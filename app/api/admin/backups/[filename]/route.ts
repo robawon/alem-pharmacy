@@ -7,12 +7,22 @@ import {
 } from "@/lib/backups";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function GET(
   _request: Request,
   context: { params: { filename: string } },
 ) {
-  const session = await getSession();
+  let session;
+  try {
+    session = await getSession();
+  } catch (error) {
+    console.error("Backup download session error:", error);
+    return NextResponse.json(
+      { success: false, message: "Authentication service temporarily unavailable." },
+      { status: 503 },
+    );
+  }
   if (!session) {
     return NextResponse.json(
       { success: false, message: "Unauthorized" },
@@ -58,7 +68,16 @@ export async function DELETE(
   _request: Request,
   context: { params: { filename: string } },
 ) {
-  const session = await getSession();
+  let session;
+  try {
+    session = await getSession();
+  } catch (error) {
+    console.error("Backup delete session error:", error);
+    return NextResponse.json(
+      { success: false, message: "Authentication service temporarily unavailable." },
+      { status: 503 },
+    );
+  }
   if (!session) {
     return NextResponse.json(
       { success: false, message: "Unauthorized" },

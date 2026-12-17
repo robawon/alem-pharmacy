@@ -6,9 +6,20 @@ import {
 } from "@/lib/backups";
 
 export const dynamic = "force-dynamic";
+export const maxDuration = 120;
 
 export async function POST(request: Request) {
-  const session = await getSession();
+  let session;
+  try {
+    session = await getSession();
+  } catch (error) {
+    console.error("Backup restore session error:", error);
+    return NextResponse.json(
+      { success: false, message: "Authentication service temporarily unavailable." },
+      { status: 503 },
+    );
+  }
+
   if (!session) {
     return NextResponse.json(
       { success: false, message: "Unauthorized" },

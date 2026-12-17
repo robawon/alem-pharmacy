@@ -65,11 +65,50 @@ function formatDate(iso: string): string {
   return date.toLocaleString();
 }
 
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
+const MAX_JSON_FALLBACK_BYTES = 6 * 1024 * 1024;
+
+function uint8ArrayToBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = "";
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    const chunk = bytes.subarray(i, i + chunkSize);
+    binary += String.fromCharCode(...chunk);
+  }
+  return btoa(binary);
+}
+
+async function compressFileWithGzip(file: File): Promise<Uint8Array | null> {
+  if (typeof CompressionStream === "undefined") return null;
+  try {
+    const compressedStream = file
+      .stream()
+      .pipeThrough(new CompressionStream("gzip"));
+    const compressedBuffer = await new Response(compressedStream).arrayBuffer();
+    return new Uint8Array(compressedBuffer);
+  } catch {
+    return null;
+  }
+}
+
 async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
   const text = await response.text();
   try {
     return text ? JSON.parse(text) : {};
   } catch {
+    if (response.status === 413) {
+      return {
+        success: false,
+        message:
+          "Backup file is too large for the server proxy (HTTP 413). Keep files under 25 MB.",
+      };
+    }
+    if (response.status === 502 || response.status === 504) {
+      return {
+        success: false,
+        message: `Gateway error (HTTP ${response.status}) while processing the backup request. Please retry or check the file format.`,
+      };
+    }
     return {
       success: false,
       message: `Server returned HTTP ${response.status}.`,
@@ -169,20 +208,91 @@ export default function AdminBackupsPage() {
       return;
     }
 
+    const lowerName = selectedFile.name.toLowerCase();
+    if (!lowerName.endsWith(".sql") && !lowerName.endsWith(".json")) {
+      setErrorMessage("Only .sql or .json backup files are supported.");
+      return;
+    }
+    if (selectedFile.size <= 0 || selectedFile.size > MAX_UPLOAD_BYTES) {
+      setErrorMessage("Backup file must be between 1 byte and 25 MB.");
+      return;
+    }
+
     setUploading(true);
     try {
+      const trimmedNotes = uploadNotes.trim() || undefined;
+      const compressedBytes =
+        selectedFile.size > 64 * 1024
+          ? await compressFileWithGzip(selectedFile)
+          : null;
+      const useCompressed =
+        compressedBytes !== null &&
+        compressedBytes.byteLength < selectedFile.size;
+
       const form = new FormData();
-      form.set("file", selectedFile);
-      if (uploadNotes.trim()) {
-        form.set("notes", uploadNotes.trim());
+      if (useCompressed && compressedBytes) {
+        const gzipBlob = new Blob([compressedBytes as unknown as BlobPart], {
+          type: "application/gzip",
+        });
+        form.set("file", gzipBlob, `${selectedFile.name}.gz`);
+        form.set("gzip", "1");
+        form.set("originalFilename", selectedFile.name);
+      } else {
+        form.set("file", selectedFile);
+      }
+      if (trimmedNotes) {
+        form.set("notes", trimmedNotes);
       }
 
-      const response = await fetch("/api/admin/backups", {
-        method: "POST",
-        body: form,
-      });
-      const result = await parseJsonSafe(response);
-      if (!response.ok || !result.success || !result.data) {
+      let response: Response | null = null;
+      let result: Record<string, any> = {};
+      let multipartNetworkError: unknown = null;
+
+      try {
+        response = await fetch("/api/admin/backups", {
+          method: "POST",
+          body: form,
+        });
+        result = await parseJsonSafe(response);
+      } catch (err) {
+        multipartNetworkError = err;
+      }
+
+      const shouldTryJsonFallback =
+        multipartNetworkError !== null ||
+        (response !== null &&
+          (response.status === 502 ||
+            response.status === 413 ||
+            response.status === 415));
+
+      if (shouldTryJsonFallback) {
+        const payloadBytes =
+          useCompressed && compressedBytes
+            ? compressedBytes
+            : new Uint8Array(await selectedFile.arrayBuffer());
+
+        if (payloadBytes.byteLength <= MAX_JSON_FALLBACK_BYTES) {
+          const encoding = useCompressed ? "gzip-base64" : "base64";
+          const content = uint8ArrayToBase64(payloadBytes);
+          const fallbackRes = await fetch("/api/admin/backups", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              action: "upload",
+              filename: selectedFile.name,
+              encoding,
+              content,
+              notes: trimmedNotes,
+            }),
+          });
+          response = fallbackRes;
+          result = await parseJsonSafe(fallbackRes);
+        } else if (multipartNetworkError) {
+          throw multipartNetworkError;
+        }
+      }
+
+      if (!response || !response.ok || !result.success || !result.data) {
         throw new Error(result.message || "Unable to upload backup file.");
       }
 
