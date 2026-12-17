@@ -4,7 +4,9 @@ import { getSession } from "@/lib/auth";
 import {
   MAX_BACKUP_UPLOAD_BYTES,
   createAndSaveBackup,
+  finalizeChunkedBackupUpload,
   listBackupSummaries,
+  saveBackupUploadChunk,
   saveUploadedBackupPayload,
 } from "@/lib/backups";
 
@@ -191,6 +193,66 @@ export async function POST(request: Request) {
       }
     } catch {
       body = {};
+    }
+
+    if (body.action === "upload-chunk") {
+      const uploadId = typeof body.uploadId === "string" ? body.uploadId : "";
+      const chunkIndex = Number(body.chunkIndex);
+      const totalChunks = Number(body.totalChunks);
+      const data = typeof body.data === "string" ? body.data : "";
+      if (!uploadId || !data || data.length > 1024 * 1024) {
+        return NextResponse.json(
+          { success: false, message: "Invalid backup upload chunk." },
+          { status: 400 },
+        );
+      }
+      const buffer = Buffer.from(data, "base64");
+      await saveBackupUploadChunk({
+        uploadId,
+        chunkIndex,
+        totalChunks,
+        buffer,
+      });
+      return NextResponse.json({
+        success: true,
+        chunkIndex,
+      });
+    }
+
+    if (body.action === "upload-complete") {
+      const uploadId = typeof body.uploadId === "string" ? body.uploadId : "";
+      const filename =
+        typeof body.filename === "string" ? body.filename.trim() : "";
+      const totalChunks = Number(body.totalChunks);
+      const encoding = body.encoding === "gzip" ? "gzip" : "raw";
+      const notes = typeof body.notes === "string" ? body.notes : undefined;
+
+      if (!uploadId || !filename) {
+        return NextResponse.json(
+          { success: false, message: "Incomplete backup upload metadata." },
+          { status: 400 },
+        );
+      }
+
+      const backup = await finalizeChunkedBackupUpload(
+        {
+          uploadId,
+          filename,
+          totalChunks,
+          encoding,
+          notes,
+        },
+        actor,
+      );
+
+      return NextResponse.json(
+        {
+          success: true,
+          message: `Backup file "${backup.filename}" added to site.`,
+          data: backup,
+        },
+        { status: 201 },
+      );
     }
 
     if (body.action === "upload") {

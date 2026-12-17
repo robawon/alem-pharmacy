@@ -66,7 +66,7 @@ function formatDate(iso: string): string {
 }
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const MAX_JSON_FALLBACK_BYTES = 6 * 1024 * 1024;
+const CHUNK_BINARY_BYTES = 300 * 1024; // 300 KB binary -> ~400 KB base64 JSON
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -76,6 +76,17 @@ function uint8ArrayToBase64(bytes: Uint8Array): string {
     binary += String.fromCharCode(...chunk);
   }
   return btoa(binary);
+}
+
+function createUploadSessionId(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 async function compressFileWithGzip(file: File): Promise<Uint8Array | null> {
@@ -132,6 +143,7 @@ export default function AdminBackupsPage() {
   const [loading, setLoading] = useState(true);
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
+  const [uploadProgress, setUploadProgress] = useState<string | null>(null);
   const [busyFilename, setBusyFilename] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
   const [backupFormat, setBackupFormat] = useState<"sql" | "json">("sql");
@@ -248,6 +260,7 @@ export default function AdminBackupsPage() {
     }
 
     setUploading(true);
+    setUploadProgress("Preparing backup file...");
     try {
       const trimmedNotes = uploadNotes.trim() || undefined;
       const compressedBytes =
@@ -257,93 +270,131 @@ export default function AdminBackupsPage() {
       const useCompressed =
         compressedBytes !== null &&
         compressedBytes.byteLength < selectedFile.size;
+      const payloadBytes =
+        useCompressed && compressedBytes
+          ? compressedBytes
+          : new Uint8Array(await selectedFile.arrayBuffer());
+      const chunkEncoding: "gzip" | "raw" = useCompressed ? "gzip" : "raw";
 
-      const form = new FormData();
-      if (useCompressed && compressedBytes) {
-        const gzipBlob = new Blob([compressedBytes as unknown as BlobPart], {
-          type: "application/gzip",
-        });
-        form.set("file", gzipBlob, `${selectedFile.name}.gz`);
-        form.set("gzip", "1");
-        form.set("originalFilename", selectedFile.name);
-      } else {
-        form.set("file", selectedFile);
-      }
-      if (trimmedNotes) {
-        form.set("notes", trimmedNotes);
-      }
-
-      let response: Response | null = null;
-      let result: Record<string, any> = {};
-      let multipartNetworkError: unknown = null;
-
-      try {
-        response = await fetch("/api/admin/backups", {
-          method: "POST",
-          body: form,
-        });
-        result = await parseJsonSafe(response);
-      } catch (err) {
-        multipartNetworkError = err;
-      }
-
-      const shouldTryJsonFallback =
-        multipartNetworkError !== null ||
-        (response !== null &&
-          (response.status === 502 ||
-            response.status === 503 ||
-            response.status === 504 ||
-            response.status === 413 ||
-            response.status === 415));
-
-      if (shouldTryJsonFallback) {
-        const payloadBytes =
-          useCompressed && compressedBytes
-            ? compressedBytes
-            : new Uint8Array(await selectedFile.arrayBuffer());
-
-        if (payloadBytes.byteLength <= MAX_JSON_FALLBACK_BYTES) {
-          const encoding = useCompressed ? "gzip-base64" : "base64";
-          const content = uint8ArrayToBase64(payloadBytes);
-          const jsonBody = JSON.stringify({
-            action: "upload",
-            filename: selectedFile.name,
-            encoding,
-            content,
-            notes: trimmedNotes,
+      const uploadViaChunks = async (): Promise<Record<string, any>> => {
+        const uploadId = createUploadSessionId();
+        const totalChunks = Math.max(
+          1,
+          Math.ceil(payloadBytes.byteLength / CHUNK_BINARY_BYTES),
+        );
+        for (let chunkIndex = 0; chunkIndex < totalChunks; chunkIndex += 1) {
+          setUploadProgress(
+            `Uploading part ${chunkIndex + 1} of ${totalChunks}...`,
+          );
+          const slice = payloadBytes.subarray(
+            chunkIndex * CHUNK_BINARY_BYTES,
+            (chunkIndex + 1) * CHUNK_BINARY_BYTES,
+          );
+          const chunkBody = JSON.stringify({
+            action: "upload-chunk",
+            uploadId,
+            chunkIndex,
+            totalChunks,
+            data: uint8ArrayToBase64(slice),
           });
-          for (let attempt = 0; attempt < 2; attempt += 1) {
-            await waitMs(attempt === 0 ? 900 : 1500);
-            const fallbackRes = await fetch("/api/admin/backups", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: jsonBody,
-            });
-            response = fallbackRes;
-            result = await parseJsonSafe(fallbackRes);
-            if (
-              fallbackRes.status !== 502 &&
-              fallbackRes.status !== 503 &&
-              fallbackRes.status !== 504
-            ) {
-              break;
+          let chunkRes: Response | null = null;
+          let chunkResult: Record<string, any> = {};
+          for (let attempt = 0; attempt < 3; attempt += 1) {
+            if (attempt > 0) await waitMs(attempt * 800);
+            try {
+              chunkRes = await fetch("/api/admin/backups", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: chunkBody,
+              });
+              chunkResult = await parseJsonSafe(chunkRes);
+              if (
+                chunkRes.status !== 502 &&
+                chunkRes.status !== 503 &&
+                chunkRes.status !== 504
+              ) {
+                break;
+              }
+            } catch (err) {
+              if (attempt === 2) throw err;
             }
           }
-        } else if (response && (response.status === 503 || response.status === 502)) {
-          await waitMs(1200);
-          const retryRes = await fetch("/api/admin/backups", {
+          if (!chunkRes || !chunkRes.ok || !chunkResult.success) {
+            throw new Error(
+              chunkResult.message ||
+                `Failed to upload backup chunk ${chunkIndex + 1} of ${totalChunks}.`,
+            );
+          }
+        }
+
+        setUploadProgress("Validating & saving backup...");
+        const completeRes = await fetch("/api/admin/backups", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            action: "upload-complete",
+            uploadId,
+            filename: selectedFile.name,
+            totalChunks,
+            encoding: chunkEncoding,
+            notes: trimmedNotes,
+          }),
+        });
+        const completeResult = await parseJsonSafe(completeRes);
+        if (!completeRes.ok || !completeResult.success || !completeResult.data) {
+          throw new Error(
+            completeResult.message || "Unable to finalize uploaded backup.",
+          );
+        }
+        return completeResult;
+      };
+
+      let result: Record<string, any> = {};
+      if (payloadBytes.byteLength > CHUNK_BINARY_BYTES) {
+        result = await uploadViaChunks();
+      } else {
+        setUploadProgress("Uploading backup file...");
+        const form = new FormData();
+        if (useCompressed && compressedBytes) {
+          const gzipBlob = new Blob([compressedBytes as unknown as BlobPart], {
+            type: "application/gzip",
+          });
+          form.set("file", gzipBlob, `${selectedFile.name}.gz`);
+          form.set("gzip", "1");
+          form.set("originalFilename", selectedFile.name);
+        } else {
+          form.set("file", selectedFile);
+        }
+        if (trimmedNotes) {
+          form.set("notes", trimmedNotes);
+        }
+
+        let response: Response | null = null;
+        let multipartError: unknown = null;
+        try {
+          response = await fetch("/api/admin/backups", {
             method: "POST",
             body: form,
           });
-          response = retryRes;
-          result = await parseJsonSafe(retryRes);
-        } else if (multipartNetworkError) {
-          throw multipartNetworkError;
+          result = await parseJsonSafe(response);
+        } catch (err) {
+          multipartError = err;
         }
-      }
 
-      if (!response || !response.ok || !result.success || !result.data) {
-        throw new Error(result.message || "Unable to upload backup file.");
+        const shouldFallback =
+          multipartError !== null ||
+          (response !== null &&
+            (response.status === 502 ||
+              response.status === 503 ||
+              response.status === 504 ||
+              response.status === 413 ||
+              response.status === 415));
+
+        if (shouldFallback) {
+          result = await uploadViaChunks();
+        } else if (!response || !response.ok || !result.success || !result.data) {
+          throw new Error(result.message || "Unable to upload backup file.");
+        }
       }
 
       setSelectedFile(null);
@@ -360,6 +411,7 @@ export default function AdminBackupsPage() {
         error instanceof Error ? error.message : "Unable to upload backup file.",
       );
     } finally {
+      setUploadProgress(null);
       setUploading(false);
     }
   }
@@ -586,7 +638,9 @@ export default function AdminBackupsPage() {
                   ) : (
                     <Upload className="h-4 w-4" />
                   )}
-                  Upload &amp; Add to Site
+                  {uploading
+                    ? uploadProgress || "Uploading..."
+                    : "Upload & Add to Site"}
                 </Button>
               </form>
             </CardContent>

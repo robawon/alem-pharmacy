@@ -1,7 +1,8 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
+import { gunzipSync } from "node:zlib";
 import { prisma } from "@/lib/prisma";
 
 export const BACKUP_FORMAT = "alem-pharmacy-backup" as const;
@@ -1406,6 +1407,7 @@ export async function listBackupSummaries(): Promise<BackupSummary[]> {
   const summaries: BackupSummary[] = [];
 
   for (const entry of entries) {
+    if (entry.startsWith(".")) continue;
     const lower = entry.toLowerCase();
     if (lower.endsWith(".meta.json")) continue;
     if (!lower.endsWith(".sql") && !lower.endsWith(".json")) continue;
@@ -1706,6 +1708,162 @@ export async function saveUploadedBackupFile(
     actor,
     notes,
   );
+}
+
+const UPLOAD_CHUNK_MAX_BYTES = 768 * 1024;
+const UPLOAD_MAX_CHUNKS = 128;
+
+function assertValidUploadId(uploadId: string): string {
+  const trimmed = String(uploadId ?? "").trim();
+  if (!isUuid(trimmed)) {
+    throw new Error("Invalid backup upload session ID.");
+  }
+  return trimmed.toLowerCase();
+}
+
+function getChunkSessionDirectory(uploadId: string): string {
+  const safeId = assertValidUploadId(uploadId);
+  const chunksRoot = path.resolve(getBackupsDirectory(), ".chunks");
+  const sessionDir = path.resolve(chunksRoot, safeId);
+  if (!sessionDir.startsWith(`${chunksRoot}${path.sep}`)) {
+    throw new Error("Invalid backup upload path.");
+  }
+  return sessionDir;
+}
+
+async function pruneExpiredChunkSessions(chunksRoot: string): Promise<void> {
+  try {
+    const entries = await readdir(chunksRoot);
+    const cutoff = Date.now() - 60 * 60 * 1000;
+    for (const entry of entries) {
+      if (!isUuid(entry)) continue;
+      const dirPath = path.join(chunksRoot, entry);
+      const st = await stat(dirPath).catch(() => null);
+      if (st && st.mtimeMs < cutoff) {
+        await rm(dirPath, { recursive: true, force: true }).catch(() => {});
+      }
+    }
+  } catch {
+    // Best-effort cleanup
+  }
+}
+
+export async function saveBackupUploadChunk(input: {
+  uploadId: string;
+  chunkIndex: number;
+  totalChunks: number;
+  buffer: Buffer;
+}): Promise<void> {
+  if (
+    !Number.isInteger(input.totalChunks) ||
+    input.totalChunks < 1 ||
+    input.totalChunks > UPLOAD_MAX_CHUNKS
+  ) {
+    throw new Error("Invalid total chunk count for backup upload.");
+  }
+  if (
+    !Number.isInteger(input.chunkIndex) ||
+    input.chunkIndex < 0 ||
+    input.chunkIndex >= input.totalChunks
+  ) {
+    throw new Error("Invalid chunk index for backup upload.");
+  }
+  if (
+    input.buffer.byteLength <= 0 ||
+    input.buffer.byteLength > UPLOAD_CHUNK_MAX_BYTES
+  ) {
+    throw new Error("Backup upload chunk size is out of bounds.");
+  }
+
+  const chunksRoot = path.resolve(getBackupsDirectory(), ".chunks");
+  const sessionDir = getChunkSessionDirectory(input.uploadId);
+  await mkdir(sessionDir, { recursive: true });
+  if (input.chunkIndex === 0) {
+    void pruneExpiredChunkSessions(chunksRoot);
+  }
+  const chunkFile = path.join(
+    sessionDir,
+    `chunk-${String(input.chunkIndex).padStart(4, "0")}.part`,
+  );
+  await writeFile(chunkFile, input.buffer);
+}
+
+export async function finalizeChunkedBackupUpload(
+  input: {
+    uploadId: string;
+    filename: string;
+    totalChunks: number;
+    encoding: "gzip" | "raw";
+    notes?: string;
+  },
+  actor: { id: string; email: string; name: string; role: string },
+): Promise<BackupSummary> {
+  if (
+    !Number.isInteger(input.totalChunks) ||
+    input.totalChunks < 1 ||
+    input.totalChunks > UPLOAD_MAX_CHUNKS
+  ) {
+    throw new Error("Invalid total chunk count for backup upload.");
+  }
+
+  const sessionDir = getChunkSessionDirectory(input.uploadId);
+  try {
+    const parts: Buffer[] = [];
+    let totalWireBytes = 0;
+    for (let i = 0; i < input.totalChunks; i += 1) {
+      const chunkFile = path.join(
+        sessionDir,
+        `chunk-${String(i).padStart(4, "0")}.part`,
+      );
+      let part: Buffer;
+      try {
+        part = await readFile(chunkFile);
+      } catch {
+        throw new Error(`Missing uploaded chunk ${i + 1} of ${input.totalChunks}.`);
+      }
+      totalWireBytes += part.byteLength;
+      if (totalWireBytes > MAX_BACKUP_UPLOAD_BYTES + 64 * 1024) {
+        throw new Error("Backup file must be between 1 byte and 25 MB.");
+      }
+      parts.push(part);
+    }
+
+    const combined = Buffer.concat(parts, totalWireBytes);
+    let buffer: Buffer;
+    if (input.encoding === "gzip") {
+      try {
+        buffer = gunzipSync(combined, {
+          maxOutputLength: MAX_BACKUP_UPLOAD_BYTES + 1024,
+        });
+      } catch (err) {
+        const code =
+          err && typeof err === "object" ? (err as { code?: string }).code : "";
+        const msg = err instanceof Error ? err.message.toLowerCase() : "";
+        if (
+          code === "ERR_BUFFER_TOO_LARGE" ||
+          msg.includes("output length") ||
+          msg.includes("too large")
+        ) {
+          throw new Error("Backup file exceeds the 25 MB limit.");
+        }
+        throw new Error("Compressed backup payload is invalid or corrupted.");
+      }
+    } else {
+      buffer = combined;
+    }
+
+    return await saveUploadedBackupPayload(
+      {
+        filename: input.filename,
+        sizeBytes: buffer.byteLength,
+        buffer,
+      },
+      actor,
+      input.notes,
+    );
+  } finally {
+    await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function readBackupFile(filename: string): Promise<{
