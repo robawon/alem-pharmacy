@@ -342,26 +342,34 @@ export default function AdminBackupsPage() {
         });
         let completeRes: Response | null = null;
         let completeResult: Record<string, any> = {};
+        let hadTransientCompleteError = false;
         for (let attempt = 0; attempt < 2; attempt += 1) {
           if (attempt > 0) await waitMs(1200);
-          completeRes = await fetch("/api/admin/backups", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: completeBody,
-          });
-          completeResult = await parseJsonSafe(
-            completeRes,
-            "saving uploaded backup",
-          );
-          if (
-            completeRes.status !== 502 &&
-            completeRes.status !== 503 &&
-            completeRes.status !== 504
-          ) {
-            break;
+          try {
+            completeRes = await fetch("/api/admin/backups", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: completeBody,
+            });
+            completeResult = await parseJsonSafe(
+              completeRes,
+              "saving uploaded backup",
+            );
+            if (
+              completeRes.status !== 502 &&
+              completeRes.status !== 503 &&
+              completeRes.status !== 504
+            ) {
+              break;
+            }
+            hadTransientCompleteError = true;
+          } catch (err) {
+            hadTransientCompleteError = true;
+            if (attempt === 1) throw err;
           }
         }
         if (
+          hadTransientCompleteError &&
           attemptMissingRecovery(completeRes, completeResult) &&
           backups.length >= 0
         ) {

@@ -3,7 +3,7 @@ import { getSession } from "@/lib/auth";
 import {
   assertValidBackupFilename,
   deleteBackupFile,
-  readBackupFile,
+  openBackupDownloadStream,
 } from "@/lib/backups";
 
 export const dynamic = "force-dynamic";
@@ -38,13 +38,15 @@ export async function GET(
 
   try {
     const filename = assertValidBackupFilename(context.params.filename);
-    const { content, contentType } = await readBackupFile(filename);
+    const { stream, sizeBytes, contentType } =
+      await openBackupDownloadStream(filename);
 
-    return new NextResponse(content, {
+    return new NextResponse(stream, {
       status: 200,
       headers: {
         "Content-Type": contentType,
         "Content-Disposition": `attachment; filename="${filename}"`,
+        "Content-Length": String(sizeBytes),
         "Cache-Control": "no-store",
       },
     });

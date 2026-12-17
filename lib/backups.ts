@@ -1,8 +1,22 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, open, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { createReadStream, createWriteStream } from "node:fs";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  unlink,
+  writeFile,
+} from "node:fs/promises";
 import path from "node:path";
-import { gunzipSync } from "node:zlib";
+import readline from "node:readline";
+import { Readable, Transform } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { createGunzip } from "node:zlib";
 import { prisma } from "@/lib/prisma";
 
 export const BACKUP_FORMAT = "alem-pharmacy-backup" as const;
@@ -1007,20 +1021,250 @@ function normalizeRowForTable(
   return row;
 }
 
-function extractSqlHeaderMetadata(normalizedSql: string): Record<string, string> {
+function extractSqlHeaderMetadataFromLines(lines: string[]): Record<string, string> {
   const headerMeta: Record<string, string> = {};
-  let pos = 0;
-  for (let lineIdx = 0; lineIdx < 40 && pos < normalizedSql.length; lineIdx += 1) {
-    const nl = normalizedSql.indexOf("\n", pos);
-    const line = (nl === -1 ? normalizedSql.slice(pos) : normalizedSql.slice(pos, nl)).trimEnd();
+  for (let i = 0; i < lines.length && i < 40; i += 1) {
+    const line = lines[i].trimEnd();
     const match = line.match(/^--\s*([A-Za-z0-9_]+):\s*(.*)$/);
     if (match) {
       headerMeta[match[1].toLowerCase()] = match[2].trim();
     }
+  }
+  return headerMeta;
+}
+
+function extractSqlHeaderMetadata(normalizedSql: string): Record<string, string> {
+  const lines: string[] = [];
+  let pos = 0;
+  for (let lineIdx = 0; lineIdx < 40 && pos < normalizedSql.length; lineIdx += 1) {
+    const nl = normalizedSql.indexOf("\n", pos);
+    lines.push(nl === -1 ? normalizedSql.slice(pos) : normalizedSql.slice(pos, nl));
     if (nl === -1) break;
     pos = nl + 1;
   }
-  return headerMeta;
+  return extractSqlHeaderMetadataFromLines(lines);
+}
+
+type IncrementalStatementMode =
+  | "normal"
+  | "single_quote"
+  | "e_string"
+  | "double_quote"
+  | "block_comment"
+  | "dollar_quote";
+
+type IncrementalStatementState = {
+  mode: IncrementalStatementMode;
+  dollarTag: string;
+  chunks: string[];
+  bufferedChars: number;
+};
+
+function createIncrementalStatementState(): IncrementalStatementState {
+  return {
+    mode: "normal",
+    dollarTag: "",
+    chunks: [],
+    bufferedChars: 0,
+  };
+}
+
+function resetIncrementalStatementState(state: IncrementalStatementState): void {
+  state.mode = "normal";
+  state.dollarTag = "";
+  state.chunks.length = 0;
+  state.bufferedChars = 0;
+}
+
+function pushStatementChunk(state: IncrementalStatementState, text: string): void {
+  if (!text) return;
+  state.bufferedChars += text.length;
+  if (state.bufferedChars > MAX_BACKUP_UPLOAD_BYTES + 64 * 1024) {
+    throw new Error("Backup .sql file statement exceeds the 25 MB limit.");
+  }
+  state.chunks.push(text);
+}
+
+function feedSqlLineToStatements(
+  lineWithNewline: string,
+  state: IncrementalStatementState,
+  onStatement: (stmt: string) => void,
+): void {
+  const len = lineWithNewline.length;
+  let i = 0;
+  let segStart = 0;
+
+  const flushSeg = (end: number) => {
+    if (end > segStart) {
+      pushStatementChunk(state, lineWithNewline.slice(segStart, end));
+    }
+  };
+
+  while (i < len) {
+    if (state.mode === "block_comment") {
+      const closeIdx = lineWithNewline.indexOf("*/", i);
+      if (closeIdx === -1) {
+        segStart = len;
+        break;
+      }
+      i = closeIdx + 2;
+      pushStatementChunk(state, " ");
+      state.mode = "normal";
+      segStart = i;
+      continue;
+    }
+
+    if (state.mode === "single_quote") {
+      const closeIdx = lineWithNewline.indexOf("'", i);
+      if (closeIdx === -1) {
+        flushSeg(len);
+        segStart = len;
+        break;
+      }
+      if (closeIdx + 1 < len && lineWithNewline[closeIdx + 1] === "'") {
+        i = closeIdx + 2;
+        continue;
+      }
+      state.mode = "normal";
+      i = closeIdx + 1;
+      continue;
+    }
+
+    if (state.mode === "e_string") {
+      const ch = lineWithNewline[i];
+      if (ch === "\\") {
+        if (i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        // Trailing backslash at end of chunk (edge case)
+        i += 1;
+        continue;
+      }
+      if (ch === "'") {
+        if (i + 1 < len && lineWithNewline[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        state.mode = "normal";
+        i += 1;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (state.mode === "double_quote") {
+      const closeIdx = lineWithNewline.indexOf('"', i);
+      if (closeIdx === -1) {
+        flushSeg(len);
+        segStart = len;
+        break;
+      }
+      if (closeIdx + 1 < len && lineWithNewline[closeIdx + 1] === '"') {
+        i = closeIdx + 2;
+        continue;
+      }
+      state.mode = "normal";
+      i = closeIdx + 1;
+      continue;
+    }
+
+    if (state.mode === "dollar_quote") {
+      const endIdx = lineWithNewline.indexOf(state.dollarTag, i);
+      if (endIdx === -1) {
+        flushSeg(len);
+        segStart = len;
+        break;
+      }
+      i = endIdx + state.dollarTag.length;
+      state.mode = "normal";
+      state.dollarTag = "";
+      continue;
+    }
+
+    // Normal mode
+    const ch = lineWithNewline[i];
+    const next = i + 1 < len ? lineWithNewline[i + 1] : "";
+
+    if (ch === "-" && next === "-") {
+      flushSeg(i);
+      pushStatementChunk(state, "\n");
+      segStart = len;
+      break;
+    }
+
+    if (ch === "/" && next === "*") {
+      flushSeg(i);
+      state.mode = "block_comment";
+      i += 2;
+      segStart = i;
+      continue;
+    }
+
+    if ((ch === "E" || ch === "e") && next === "'") {
+      state.mode = "e_string";
+      i += 2;
+      continue;
+    }
+
+    if (ch === "'") {
+      state.mode = "single_quote";
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      state.mode = "double_quote";
+      i += 1;
+      continue;
+    }
+
+    if (ch === "$") {
+      const tagMatch = lineWithNewline
+        .slice(i, Math.min(len, i + 64))
+        .match(/^\$([a-zA-Z0-9_]*)\$/);
+      if (tagMatch) {
+        state.dollarTag = tagMatch[0];
+        state.mode = "dollar_quote";
+        i += state.dollarTag.length;
+        continue;
+      }
+    }
+
+    if (ch === ";") {
+      flushSeg(i);
+      const stmt = (
+        state.chunks.length <= 1
+          ? (state.chunks[0] ?? "")
+          : state.chunks.join("")
+      ).trim();
+      resetIncrementalStatementState(state);
+      if (stmt) {
+        onStatement(stmt);
+      }
+      i += 1;
+      segStart = i;
+      continue;
+    }
+
+    i += 1;
+  }
+
+  flushSeg(len);
+}
+
+function flushIncrementalStatementState(
+  state: IncrementalStatementState,
+  onStatement: (stmt: string) => void,
+): void {
+  const tail = (
+    state.chunks.length <= 1 ? (state.chunks[0] ?? "") : state.chunks.join("")
+  ).trim();
+  resetIncrementalStatementState(state);
+  if (tail) {
+    onStatement(tail);
+  }
 }
 
 function countInsertTupleRows(valuesClause: string): number {
@@ -1064,6 +1308,288 @@ function countInsertTupleRows(valuesClause: string): number {
   return count;
 }
 
+type DetectedTextEncoding = {
+  encoding: "utf8" | "utf16le" | "utf16be";
+  skipBytes: number;
+};
+
+async function detectFileTextEncoding(filepath: string): Promise<DetectedTextEncoding> {
+  const fileStat = await stat(filepath);
+  const fh = await open(filepath, "r");
+  try {
+    const sample = Buffer.allocUnsafe(64);
+    const { bytesRead } = await fh.read(sample, 0, 64, 0);
+    const buf = sample.subarray(0, bytesRead);
+
+    if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xfe) {
+      return { encoding: "utf16le", skipBytes: 2 };
+    }
+    if (buf.length >= 2 && buf[0] === 0xfe && buf[1] === 0xff) {
+      return { encoding: "utf16be", skipBytes: 2 };
+    }
+    if (buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf) {
+      return { encoding: "utf8", skipBytes: 3 };
+    }
+    if (buf.length >= 8 && fileStat.size % 2 === 0) {
+      let oddNulls = 0;
+      let evenNonNulls = 0;
+      for (let i = 0; i < buf.length - (buf.length % 2); i += 2) {
+        if (buf[i] !== 0) evenNonNulls += 1;
+        if (buf[i + 1] === 0) oddNulls += 1;
+      }
+      if (evenNonNulls >= buf.length / 4 && oddNulls >= buf.length / 4) {
+        return { encoding: "utf16le", skipBytes: 0 };
+      }
+    }
+    return { encoding: "utf8", skipBytes: 0 };
+  } finally {
+    await fh.close();
+  }
+}
+
+async function normalizeSqlFileToCleanUtf8(
+  sourcePath: string,
+  destPath: string,
+): Promise<{ path: string; converted: boolean }> {
+  const detected = await detectFileTextEncoding(sourcePath);
+  if (detected.encoding === "utf8" && detected.skipBytes === 0) {
+    return { path: sourcePath, converted: false };
+  }
+
+  let isFirstChunk = true;
+  let leftoverByte: number | null = null;
+  const decoder = new Transform({
+    transform(chunk: Buffer, _enc, callback) {
+      try {
+        if (detected.encoding === "utf8") {
+          let str = chunk.toString("utf8");
+          if (isFirstChunk) {
+            isFirstChunk = false;
+            str = str.replace(/^\uFEFF/, "");
+          }
+          if (str.includes("\0")) {
+            callback(new Error("Backup .sql file cannot contain binary null bytes."));
+            return;
+          }
+          callback(null, Buffer.from(str, "utf8"));
+          return;
+        }
+
+        let buf = chunk;
+        if (leftoverByte !== null) {
+          buf = Buffer.concat([Buffer.from([leftoverByte]), chunk]);
+          leftoverByte = null;
+        }
+        if (buf.length % 2 === 1) {
+          leftoverByte = buf[buf.length - 1];
+          buf = buf.subarray(0, buf.length - 1);
+        }
+        if (buf.length === 0) {
+          callback();
+          return;
+        }
+
+        let work = buf;
+        if (detected.encoding === "utf16be") {
+          work = Buffer.allocUnsafe(buf.length);
+          for (let i = 0; i < buf.length; i += 2) {
+            work[i] = buf[i + 1];
+            work[i + 1] = buf[i];
+          }
+        }
+
+        let str = work.toString("utf16le");
+        if (isFirstChunk) {
+          isFirstChunk = false;
+          str = str.replace(/^\uFEFF/, "");
+        }
+        if (str.includes("\0")) {
+          callback(new Error("Backup .sql file cannot contain binary null bytes."));
+          return;
+        }
+        callback(null, Buffer.from(str, "utf8"));
+      } catch (err) {
+        callback(err instanceof Error ? err : new Error("Failed to decode SQL backup text."));
+      }
+    },
+  });
+
+  await pipeline(
+    createReadStream(sourcePath, {
+      start: detected.skipBytes,
+      highWaterMark: 64 * 1024,
+    }),
+    decoder,
+    createWriteStream(destPath),
+  );
+
+  return { path: destPath, converted: true };
+}
+
+export async function inspectSqlFileSummaryStream(
+  filepath: string,
+  options?: {
+    sourceOverride?: "generated" | "uploaded";
+    notesOverride?: string;
+    actorEmail?: string;
+    actorName?: string;
+  },
+): Promise<Omit<BackupSummary, "filename" | "sizeBytes"> & { isAlemSqlHeader: boolean }> {
+  const detected = await detectFileTextEncoding(filepath);
+  let scanPath = filepath;
+  let tempUtf8Path: string | null = null;
+
+  if (detected.encoding !== "utf8" || detected.skipBytes > 0) {
+    tempUtf8Path = `${filepath}.${randomUUID()}.utf8.tmp`;
+    await normalizeSqlFileToCleanUtf8(filepath, tempUtf8Path);
+    scanPath = tempUtf8Path;
+  }
+
+  try {
+    const hash = createHash("sha256");
+    let firstHashChunk = true;
+    const stream = createReadStream(scanPath, {
+      encoding: "utf8",
+      highWaterMark: 64 * 1024,
+    });
+    stream.on("data", (chunk: string | Buffer) => {
+      let text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (firstHashChunk) {
+        firstHashChunk = false;
+        if (text.charCodeAt(0) === 0xfeff) {
+          text = text.slice(1);
+        }
+      }
+      hash.update(text, "utf8");
+    });
+
+    const rl = readline.createInterface({
+      input: stream,
+      crlfDelay: Infinity,
+    });
+
+    const headerLines: string[] = [];
+    const tableSet = new Set<string>(BACKUP_TABLES);
+    const counts: Record<keyof BackupDataTables, number> = {
+      catalog_items: 0,
+      inventory: 0,
+      prescriptions: 0,
+      uploaded_prescriptions: 0,
+      customer_orders: 0,
+      pharmacy_orders: 0,
+      completed_sales: 0,
+      staff_profiles: 0,
+      audit_logs: 0,
+    };
+
+    let recognizedTableStatements = 0;
+    let inCopyBlock = false;
+    let copyTableName: keyof BackupDataTables | null = null;
+    const stmtState = createIncrementalStatementState();
+
+    const handleStatement = (stmt: string) => {
+      if (!/^INSERT\s+/i.test(stmt)) return;
+      const insertMatch = stmt.match(
+        /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+      );
+      if (!insertMatch) return;
+      const tableName = stripIdentifierQuotes(insertMatch[1]);
+      if (!tableSet.has(tableName)) return;
+      recognizedTableStatements += 1;
+      counts[tableName as keyof BackupDataTables] += countInsertTupleRows(insertMatch[3]);
+    };
+
+    let lineIdx = 0;
+    for await (const rawLine of rl) {
+      if (rawLine.includes("\0")) {
+        rl.close();
+        stream.destroy();
+        throw new Error("Backup .sql file cannot contain binary null bytes.");
+      }
+
+      const line =
+        lineIdx === 0 && rawLine.charCodeAt(0) === 0xfeff
+          ? rawLine.slice(1)
+          : rawLine;
+      if (lineIdx < 40) {
+        headerLines.push(line);
+      }
+      lineIdx += 1;
+
+      if (inCopyBlock) {
+        if (line.trim() === "\\.") {
+          inCopyBlock = false;
+          copyTableName = null;
+        } else if (copyTableName !== null && line !== "") {
+          counts[copyTableName] += 1;
+        }
+        continue;
+      }
+
+      if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
+        continue;
+      }
+
+      const copyMatch = line.match(
+        /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
+      );
+      if (copyMatch) {
+        flushIncrementalStatementState(stmtState, handleStatement);
+        const tableName = stripIdentifierQuotes(copyMatch[1]);
+        const isSupportedTable = tableSet.has(tableName);
+        if (isSupportedTable) {
+          recognizedTableStatements += 1;
+          copyTableName = tableName as keyof BackupDataTables;
+        } else {
+          copyTableName = null;
+        }
+        inCopyBlock = true;
+        continue;
+      }
+
+      feedSqlLineToStatements(`${line}\n`, stmtState, handleStatement);
+    }
+
+    flushIncrementalStatementState(stmtState, handleStatement);
+
+    const headerMeta = extractSqlHeaderMetadataFromLines(headerLines);
+    const isAlemSqlHeader = (headerMeta.format ?? "").startsWith(SQL_BACKUP_HEADER);
+    const totalRecords = Object.values(counts).reduce((sum, n) => sum + n, 0);
+
+    if (!isAlemSqlHeader && recognizedTableStatements === 0 && totalRecords === 0) {
+      throw new Error(
+        "SQL file does not contain any recognized Alem Pharmacy table data (INSERT INTO or COPY statements).",
+      );
+    }
+
+    return {
+      isAlemSqlHeader,
+      fileFormat: "sql",
+      createdAt: headerMeta.createdat || new Date().toISOString(),
+      createdBy: {
+        id: headerMeta.createdbyid || "sql-import",
+        email: options?.actorEmail || headerMeta.createdbyemail || "sql-backup",
+        name: options?.actorName || headerMeta.createdbyname || "SQL Backup",
+      },
+      notes: options?.notesOverride || headerMeta.notes || undefined,
+      source:
+        options?.sourceOverride ??
+        (headerMeta.source === "uploaded"
+          ? "uploaded"
+          : !isAlemSqlHeader && !headerMeta.createdbyid
+            ? "uploaded"
+            : "generated"),
+      checksum: headerMeta.datachecksum || hash.digest("hex"),
+      totalRecords,
+      counts,
+    };
+  } finally {
+    if (tempUtf8Path) {
+      await unlink(tempUtf8Path).catch(() => {});
+    }
+  }
+}
+
 export function inspectSqlBackupSummary(
   rawSql: string,
   options?: {
@@ -1095,11 +1621,20 @@ export function inspectSqlBackupSummary(
   };
   let recognizedTableStatements = 0;
 
-  // Lightweight single-pass line scan for COPY blocks while collecting non-COPY SQL slices
-  const nonCopyChunks: string[] = [];
-  let nonCopyStart = pos;
-  const len = rawSql.length;
+  const stmtState = createIncrementalStatementState();
+  const handleStatement = (stmt: string) => {
+    if (!/^INSERT\s+/i.test(stmt)) return;
+    const insertMatch = stmt.match(
+      /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+    );
+    if (!insertMatch) return;
+    const tableName = stripIdentifierQuotes(insertMatch[1]);
+    if (!tableSet.has(tableName)) return;
+    recognizedTableStatements += 1;
+    counts[tableName as keyof BackupDataTables] += countInsertTupleRows(insertMatch[3]);
+  };
 
+  const len = rawSql.length;
   while (pos < len) {
     const nl = rawSql.indexOf("\n", pos);
     const rawLineEnd = nl === -1 ? len : nl;
@@ -1108,12 +1643,9 @@ export function inspectSqlBackupSummary(
         ? rawLineEnd - 1
         : rawLineEnd;
     const line = rawSql.slice(pos, lineEnd);
+    pos = nl === -1 ? len : nl + 1;
 
-    // Strip psql meta-commands like \restrict / \unrestrict / \connect
     if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
-      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
-      pos = nl === -1 ? len : nl + 1;
-      nonCopyStart = pos;
       continue;
     }
 
@@ -1121,12 +1653,11 @@ export function inspectSqlBackupSummary(
       /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
     );
     if (copyMatch) {
-      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
+      flushIncrementalStatementState(stmtState, handleStatement);
       const tableName = stripIdentifierQuotes(copyMatch[1]);
       const isSupportedTable = tableSet.has(tableName);
       if (isSupportedTable) recognizedTableStatements += 1;
 
-      pos = nl === -1 ? len : nl + 1;
       while (pos < len) {
         const nextNl = rawSql.indexOf("\n", pos);
         const rawDataEnd = nextNl === -1 ? len : nextNl;
@@ -1141,28 +1672,12 @@ export function inspectSqlBackupSummary(
           counts[tableName as keyof BackupDataTables] += 1;
         }
       }
-      nonCopyStart = pos;
       continue;
     }
 
-    pos = nl === -1 ? len : nl + 1;
+    feedSqlLineToStatements(`${line}\n`, stmtState, handleStatement);
   }
-  if (nonCopyStart < len) {
-    nonCopyChunks.push(rawSql.slice(nonCopyStart));
-  }
-
-  const nonCopySql = nonCopyChunks.length <= 1 ? (nonCopyChunks[0] ?? "") : nonCopyChunks.join("");
-  const statements = splitSqlStatements(nonCopySql);
-  for (const stmt of statements) {
-    const insertMatch = stmt.match(
-      /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
-    );
-    if (!insertMatch) continue;
-    const tableName = stripIdentifierQuotes(insertMatch[1]);
-    if (!tableSet.has(tableName)) continue;
-    recognizedTableStatements += 1;
-    counts[tableName as keyof BackupDataTables] += countInsertTupleRows(insertMatch[3]);
-  }
+  flushIncrementalStatementState(stmtState, handleStatement);
 
   const isAlemSqlHeader = (headerMeta.format ?? "").startsWith(SQL_BACKUP_HEADER);
   const totalRecords = Object.values(counts).reduce((sum, n) => sum + n, 0);
@@ -1195,6 +1710,177 @@ export function inspectSqlBackupSummary(
   };
 }
 
+export async function parseSqlBackupFromFile(
+  filepath: string,
+  options?: { skipChecksum?: boolean },
+): Promise<BackupArchive> {
+  const detected = await detectFileTextEncoding(filepath);
+  let scanPath = filepath;
+  let tempUtf8Path: string | null = null;
+
+  if (detected.encoding !== "utf8" || detected.skipBytes > 0) {
+    tempUtf8Path = `${filepath}.${randomUUID()}.utf8.tmp`;
+    await normalizeSqlFileToCleanUtf8(filepath, tempUtf8Path);
+    scanPath = tempUtf8Path;
+  }
+
+  try {
+    const hash = options?.skipChecksum ? null : createHash("sha256");
+    let firstHashChunk = true;
+    const stream = createReadStream(scanPath, {
+      encoding: "utf8",
+      highWaterMark: 64 * 1024,
+    });
+    if (hash) {
+      stream.on("data", (chunk: string | Buffer) => {
+        let text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+        if (firstHashChunk) {
+          firstHashChunk = false;
+          if (text.charCodeAt(0) === 0xfeff) {
+            text = text.slice(1);
+          }
+        }
+        hash.update(text, "utf8");
+      });
+    }
+
+    const rl = readline.createInterface({
+      input: stream,
+      crlfDelay: Infinity,
+    });
+
+    const headerLines: string[] = [];
+    const data = createEmptyTables();
+    const tableSet = new Set<string>(BACKUP_TABLES);
+    let recognizedTableStatements = 0;
+    let inCopyBlock = false;
+    let copyTableName: keyof BackupDataTables | null = null;
+    let copyCols: string[] = [];
+    const stmtState = createIncrementalStatementState();
+
+    const handleStatement = (stmt: string) => {
+      if (!/^INSERT\s+/i.test(stmt)) return;
+      const insertMatch = stmt.match(
+        /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+      );
+      if (!insertMatch) return;
+
+      const tableName = stripIdentifierQuotes(insertMatch[1]);
+      if (!tableSet.has(tableName)) return;
+
+      recognizedTableStatements += 1;
+      const typedTable = tableName as keyof BackupDataTables;
+      const cols = insertMatch[2]
+        ? insertMatch[2].split(",").map(stripIdentifierQuotes)
+        : DEFAULT_TABLE_COLUMNS[typedTable];
+      const tuples = parseValuesTuples(insertMatch[3]);
+
+      for (const tuple of tuples) {
+        const rowObj: Record<string, unknown> = {};
+        for (let c = 0; c < cols.length && c < tuple.length; c += 1) {
+          rowObj[cols[c]] = tuple[c];
+        }
+        data[typedTable].push(normalizeRowForTable(typedTable, rowObj));
+      }
+    };
+
+    let lineIdx = 0;
+    for await (const rawLine of rl) {
+      if (rawLine.includes("\0")) {
+        rl.close();
+        stream.destroy();
+        throw new Error("Backup .sql file cannot contain binary null bytes.");
+      }
+
+      const line =
+        lineIdx === 0 && rawLine.charCodeAt(0) === 0xfeff
+          ? rawLine.slice(1)
+          : rawLine;
+      if (lineIdx < 40) {
+        headerLines.push(line);
+      }
+      lineIdx += 1;
+
+      if (inCopyBlock) {
+        if (line.trim() === "\\.") {
+          inCopyBlock = false;
+          copyTableName = null;
+          copyCols = [];
+        } else if (copyTableName !== null && line !== "") {
+          const fields = line.split("\t");
+          const rowObj: Record<string, unknown> = {};
+          for (let c = 0; c < copyCols.length && c < fields.length; c += 1) {
+            rowObj[copyCols[c]] = unescapeCopyField(fields[c]);
+          }
+          data[copyTableName].push(normalizeRowForTable(copyTableName, rowObj));
+        }
+        continue;
+      }
+
+      if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
+        continue;
+      }
+
+      const copyMatch = line.match(
+        /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
+      );
+      if (copyMatch) {
+        flushIncrementalStatementState(stmtState, handleStatement);
+        const tableName = stripIdentifierQuotes(copyMatch[1]);
+        const isSupportedTable = tableSet.has(tableName);
+        if (isSupportedTable) {
+          recognizedTableStatements += 1;
+          copyTableName = tableName as keyof BackupDataTables;
+          copyCols = copyMatch[2]
+            ? copyMatch[2].split(",").map(stripIdentifierQuotes)
+            : DEFAULT_TABLE_COLUMNS[copyTableName];
+        } else {
+          copyTableName = null;
+          copyCols = [];
+        }
+        inCopyBlock = true;
+        continue;
+      }
+
+      feedSqlLineToStatements(`${line}\n`, stmtState, handleStatement);
+    }
+
+    flushIncrementalStatementState(stmtState, handleStatement);
+
+    const headerMeta = extractSqlHeaderMetadataFromLines(headerLines);
+    const isAlemSqlHeader = (headerMeta.format ?? "").startsWith(SQL_BACKUP_HEADER);
+    const counts = buildCounts(data);
+    const totalRecords = Object.values(counts).reduce((sum, n) => sum + n, 0);
+
+    if (!isAlemSqlHeader && recognizedTableStatements === 0 && totalRecords === 0) {
+      throw new Error(
+        "SQL file does not contain any recognized Alem Pharmacy table data (INSERT INTO or COPY statements).",
+      );
+    }
+
+    return {
+      format: BACKUP_FORMAT,
+      version: BACKUP_VERSION,
+      createdAt: headerMeta.createdat || new Date().toISOString(),
+      createdBy: {
+        id: headerMeta.createdbyid || "sql-import",
+        email: headerMeta.createdbyemail || "sql-backup",
+        name: headerMeta.createdbyname || "SQL Backup",
+      },
+      notes: headerMeta.notes || undefined,
+      source: headerMeta.source === "uploaded" ? "uploaded" : "generated",
+      checksum:
+        headerMeta.datachecksum || (hash ? hash.digest("hex") : ""),
+      counts,
+      data,
+    };
+  } finally {
+    if (tempUtf8Path) {
+      await unlink(tempUtf8Path).catch(() => {});
+    }
+  }
+}
+
 export function parseSqlBackup(rawSql: string): BackupArchive {
   if (rawSql.includes("\0")) {
     throw new Error("Backup .sql file cannot contain binary null bytes.");
@@ -1209,11 +1895,34 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
   const tableSet = new Set<string>(BACKUP_TABLES);
   let recognizedTableStatements = 0;
 
-  // 1. Extract COPY ... FROM stdin; blocks first before stripping comments
-  const nonCopyChunks: string[] = [];
-  let nonCopyStart = pos;
-  const len = rawSql.length;
+  const stmtState = createIncrementalStatementState();
+  const handleStatement = (stmt: string) => {
+    if (!/^INSERT\s+/i.test(stmt)) return;
+    const insertMatch = stmt.match(
+      /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+    );
+    if (!insertMatch) return;
 
+    const tableName = stripIdentifierQuotes(insertMatch[1]);
+    if (!tableSet.has(tableName)) return;
+
+    recognizedTableStatements += 1;
+    const typedTable = tableName as keyof BackupDataTables;
+    const cols = insertMatch[2]
+      ? insertMatch[2].split(",").map(stripIdentifierQuotes)
+      : DEFAULT_TABLE_COLUMNS[typedTable];
+    const tuples = parseValuesTuples(insertMatch[3]);
+
+    for (const tuple of tuples) {
+      const rowObj: Record<string, unknown> = {};
+      for (let c = 0; c < cols.length && c < tuple.length; c += 1) {
+        rowObj[cols[c]] = tuple[c];
+      }
+      data[typedTable].push(normalizeRowForTable(typedTable, rowObj));
+    }
+  };
+
+  const len = rawSql.length;
   while (pos < len) {
     const nl = rawSql.indexOf("\n", pos);
     const rawLineEnd = nl === -1 ? len : nl;
@@ -1222,11 +1931,9 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
         ? rawLineEnd - 1
         : rawLineEnd;
     const line = rawSql.slice(pos, lineEnd);
+    pos = nl === -1 ? len : nl + 1;
 
     if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
-      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
-      pos = nl === -1 ? len : nl + 1;
-      nonCopyStart = pos;
       continue;
     }
 
@@ -1234,7 +1941,7 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
       /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
     );
     if (copyMatch) {
-      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
+      flushIncrementalStatementState(stmtState, handleStatement);
       const tableName = stripIdentifierQuotes(copyMatch[1]);
       const cols = copyMatch[2]
         ? copyMatch[2].split(",").map(stripIdentifierQuotes)
@@ -1244,7 +1951,6 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
       const isSupportedTable = tableSet.has(tableName);
       if (isSupportedTable) recognizedTableStatements += 1;
 
-      pos = nl === -1 ? len : nl + 1;
       while (pos < len) {
         const nextNl = rawSql.indexOf("\n", pos);
         const rawDataEnd = nextNl === -1 ? len : nextNl;
@@ -1265,43 +1971,12 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
           data[typedTable].push(normalizeRowForTable(typedTable, rowObj));
         }
       }
-      nonCopyStart = pos;
       continue;
     }
 
-    pos = nl === -1 ? len : nl + 1;
+    feedSqlLineToStatements(`${line}\n`, stmtState, handleStatement);
   }
-  if (nonCopyStart < len) {
-    nonCopyChunks.push(rawSql.slice(nonCopyStart));
-  }
-
-  // 2. Parse INSERT INTO statements
-  const nonCopySql = nonCopyChunks.length <= 1 ? (nonCopyChunks[0] ?? "") : nonCopyChunks.join("");
-  const statements = splitSqlStatements(nonCopySql);
-  for (const stmt of statements) {
-    const insertMatch = stmt.match(
-      /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
-    );
-    if (!insertMatch) continue;
-
-    const tableName = stripIdentifierQuotes(insertMatch[1]);
-    if (!tableSet.has(tableName)) continue;
-
-    recognizedTableStatements += 1;
-    const typedTable = tableName as keyof BackupDataTables;
-    const cols = insertMatch[2]
-      ? insertMatch[2].split(",").map(stripIdentifierQuotes)
-      : DEFAULT_TABLE_COLUMNS[typedTable];
-    const tuples = parseValuesTuples(insertMatch[3]);
-
-    for (const tuple of tuples) {
-      const rowObj: Record<string, unknown> = {};
-      for (let c = 0; c < cols.length && c < tuple.length; c += 1) {
-        rowObj[cols[c]] = tuple[c];
-      }
-      data[typedTable].push(normalizeRowForTable(typedTable, rowObj));
-    }
-  }
+  flushIncrementalStatementState(stmtState, handleStatement);
 
   const isAlemSqlHeader = (headerMeta.format ?? "").startsWith(SQL_BACKUP_HEADER);
   const counts = buildCounts(data);
@@ -1450,17 +2125,18 @@ export async function listBackupSummaries(): Promise<BackupSummary[]> {
         // Sidecar missing or stale — inspect once and regenerate
       }
 
-      const rawText = await readFile(filepath, "utf8");
       const format = getBackupFileFormat(entry);
       let summary: BackupSummary;
       if (format === "sql") {
-        const inspected = inspectSqlBackupSummary(rawText);
+        const inspected = await inspectSqlFileSummaryStream(filepath);
+        const { isAlemSqlHeader: _ignored, ...rest } = inspected;
         summary = {
-          ...inspected,
+          ...rest,
           filename: entry,
           sizeBytes: fileStat.size,
         };
       } else {
+        const rawText = await readFile(filepath, "utf8");
         const archive = validateBackupArchive(JSON.parse(rawText));
         summary = summarizeArchive(
           entry,
@@ -1483,89 +2159,368 @@ export async function listBackupSummaries(): Promise<BackupSummary[]> {
   );
 }
 
+function serializeJsonCompatibleValue(value: unknown): unknown {
+  if (value === null || value === undefined) return null;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value === "object") {
+    const maybeToJson = value as { toJSON?: () => unknown };
+    if (typeof maybeToJson.toJSON === "function") {
+      return maybeToJson.toJSON();
+    }
+    if (Array.isArray(value)) {
+      return value.map(serializeJsonCompatibleValue);
+    }
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = serializeJsonCompatibleValue(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+function serializeRowForBackup(row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    if (v !== undefined) {
+      out[k] = serializeJsonCompatibleValue(v);
+    }
+  }
+  return out;
+}
+
+async function fetchTableInBatches(
+  table: keyof BackupDataTables,
+  batchSize: number,
+  onBatch: (rows: Record<string, unknown>[]) => Promise<void>,
+): Promise<number> {
+  let lastId: string | null = null;
+  let total = 0;
+
+  while (true) {
+    let rows: Record<string, unknown>[] = [];
+    const cursor = lastId ? { id: lastId } : undefined;
+    const skip = lastId ? 1 : undefined;
+
+    switch (table) {
+      case "staff_profiles":
+        rows = (await prisma.staff_profiles.findMany({
+          select: {
+            id: true,
+            name: true,
+            email: true,
+            role: true,
+            status: true,
+            joined_at: true,
+            is_verified: true,
+            is_active: true,
+            avatar_url: true,
+          },
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "catalog_items":
+        rows = (await prisma.catalog_items.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "inventory":
+        rows = (await prisma.inventory.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "prescriptions":
+        rows = (await prisma.prescriptions.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "uploaded_prescriptions":
+        rows = (await prisma.uploaded_prescriptions.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "customer_orders":
+        rows = (await prisma.customer_orders.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "pharmacy_orders":
+        rows = (await prisma.pharmacy_orders.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "completed_sales":
+        rows = (await prisma.completed_sales.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+      case "audit_logs":
+        rows = (await prisma.audit_logs.findMany({
+          orderBy: { id: "asc" },
+          take: batchSize,
+          cursor,
+          skip,
+        })) as unknown as Record<string, unknown>[];
+        break;
+    }
+
+    if (rows.length === 0) break;
+    const serialized = rows.map(serializeRowForBackup);
+    await onBatch(serialized);
+    total += rows.length;
+    lastId = String(rows[rows.length - 1].id ?? "");
+    if (rows.length < batchSize || !lastId) break;
+  }
+
+  return total;
+}
+
+async function writeUtf8ToFileHandle(
+  fh: Awaited<ReturnType<typeof open>>,
+  text: string,
+  state: { bytesWritten: number },
+): Promise<number> {
+  const startOffset = state.bytesWritten;
+  const buf = Buffer.from(text, "utf8");
+  let offset = 0;
+  while (offset < buf.length) {
+    const res = await fh.write(buf, offset, buf.length - offset, state.bytesWritten);
+    offset += res.bytesWritten;
+    state.bytesWritten += res.bytesWritten;
+  }
+  return startOffset;
+}
+
 export async function createAndSaveBackup(
   actor: { id: string; email: string; name: string; role: string },
   notes?: string,
   fileFormat: BackupFileFormat = "sql",
 ): Promise<BackupSummary> {
-  const [
-    catalogItems,
-    inventoryRows,
-    prescriptions,
-    uploadedPrescriptions,
-    customerOrders,
-    pharmacyOrders,
-    completedSales,
-    staffProfiles,
-    auditLogs,
-  ] = await Promise.all([
-    prisma.catalog_items.findMany({ orderBy: { created_at: "asc" } }),
-    prisma.inventory.findMany({ orderBy: { created_at: "asc" } }),
-    prisma.prescriptions.findMany({ orderBy: { created_at: "asc" } }),
-    prisma.uploaded_prescriptions.findMany({ orderBy: { uploaded_at: "asc" } }),
-    prisma.customer_orders.findMany({ orderBy: { created_at: "asc" } }),
-    prisma.pharmacy_orders.findMany({ orderBy: { created_at: "asc" } }),
-    prisma.completed_sales.findMany({ orderBy: { timestamp: "asc" } }),
-    prisma.staff_profiles.findMany({
-      select: {
-        id: true,
-        name: true,
-        email: true,
-        role: true,
-        status: true,
-        joined_at: true,
-        is_verified: true,
-        is_active: true,
-        avatar_url: true,
-      },
-      orderBy: { joined_at: "asc" },
-    }),
-    prisma.audit_logs.findMany({ orderBy: { timestamp: "asc" } }),
-  ]);
-
-  const data: BackupDataTables = toSerializable({
-    catalog_items: catalogItems,
-    inventory: inventoryRows,
-    prescriptions,
-    uploaded_prescriptions: uploadedPrescriptions,
-    customer_orders: customerOrders,
-    pharmacy_orders: pharmacyOrders,
-    completed_sales: completedSales,
-    staff_profiles: staffProfiles,
-    audit_logs: auditLogs,
-  });
-
   const createdAt = new Date().toISOString();
   const cleanNotes = notes?.trim() ? notes.trim().slice(0, 200) : undefined;
-  const archive: BackupArchive = {
-    format: BACKUP_FORMAT,
-    version: BACKUP_VERSION,
-    createdAt,
-    createdBy: {
-      id: actor.id,
-      email: actor.email,
-      name: actor.name,
-    },
-    ...(cleanNotes ? { notes: cleanNotes } : {}),
-    source: "generated",
-    checksum: computeBackupChecksum(data),
-    counts: buildCounts(data),
-    data,
-  };
-
   const timestampSlug = createdAt.replace(/[:.]/g, "-");
   const shortId = randomUUID().slice(0, 8);
-  const ext = fileFormat === "json" ? "json" : "sql";
+  const ext: BackupFileFormat = fileFormat === "json" ? "json" : "sql";
   const filename = `alem-pharmacy-backup-${timestampSlug}-${shortId}.${ext}`;
 
   const dir = getBackupsDirectory();
   await mkdir(dir, { recursive: true });
   const filepath = getBackupFilePath(filename);
-  const serialized =
-    ext === "sql" ? renderSqlBackup(archive) : JSON.stringify(archive, null, 2);
-  await writeFile(filepath, serialized, { encoding: "utf8", flag: "wx" });
 
-  const totalRecords = Object.values(archive.counts).reduce((s, n) => s + n, 0);
+  const counts: Record<keyof BackupDataTables, number> = {
+    catalog_items: 0,
+    inventory: 0,
+    prescriptions: 0,
+    uploaded_prescriptions: 0,
+    customer_orders: 0,
+    pharmacy_orders: 0,
+    completed_sales: 0,
+    staff_profiles: 0,
+    audit_logs: 0,
+  };
+
+  let checksum = "";
+  let totalBytes = 0;
+
+  if (ext === "sql") {
+    const dataHash = createHash("sha256");
+    const writeState = { bytesWritten: 0 };
+    const fh = await open(filepath, "wx+");
+    try {
+      const headerLines = [
+        "-- Alem Pharmacy SQL Backup",
+        `-- Format: ${SQL_BACKUP_HEADER} v${BACKUP_VERSION}`,
+        `-- CreatedAt: ${sanitizeCommentValue(createdAt)}`,
+        `-- CreatedById: ${sanitizeCommentValue(actor.id)}`,
+        `-- CreatedByEmail: ${sanitizeCommentValue(actor.email)}`,
+        `-- CreatedByName: ${sanitizeCommentValue(actor.name)}`,
+        "-- Source: generated",
+      ];
+      if (cleanNotes) {
+        headerLines.push(`-- Notes: ${sanitizeCommentValue(cleanNotes)}`);
+      }
+      await writeUtf8ToFileHandle(fh, `${headerLines.join("\n")}\n-- DataChecksum: `, writeState);
+      const placeholder = "0".repeat(64);
+      const checksumOffset = await writeUtf8ToFileHandle(fh, placeholder, writeState);
+      await writeUtf8ToFileHandle(fh, "\n\nBEGIN;\n\n", writeState);
+
+      dataHash.update("{", "utf8");
+      for (let tIdx = 0; tIdx < BACKUP_TABLES.length; tIdx += 1) {
+        const table = BACKUP_TABLES[tIdx];
+        const cols = DEFAULT_TABLE_COLUMNS[table];
+        const quotedCols = cols.map((c) => `"${c}"`).join(", ");
+        const updateCols =
+          table === "staff_profiles" || table === "audit_logs"
+            ? ""
+            : cols
+                .filter((c) => c !== "id" && c !== "created_at")
+                .map((c) => `"${c}" = EXCLUDED."${c}"`)
+                .join(", ");
+
+        dataHash.update(`${tIdx === 0 ? "" : ","}${JSON.stringify(table)}:[`, "utf8");
+        let isFirstRow = true;
+
+        const rowCount = await fetchTableInBatches(table, 500, async (batchRows) => {
+          const chunkLines: string[] = [];
+          if (isFirstRow) {
+            chunkLines.push(`-- Table: ${table}`);
+          }
+          for (const row of batchRows) {
+            const serializedRow = JSON.stringify(row);
+            dataHash.update(`${isFirstRow ? "" : ","}${serializedRow}`, "utf8");
+            isFirstRow = false;
+
+            const valuesSql = cols
+              .map((col) => formatSqlValue(table, col, row[col]))
+              .join(", ");
+            if (table === "staff_profiles" || table === "audit_logs") {
+              chunkLines.push(
+                `INSERT INTO "public"."${table}" (${quotedCols}) VALUES (${valuesSql}) ON CONFLICT ("id") DO NOTHING;`,
+              );
+            } else {
+              chunkLines.push(
+                `INSERT INTO "public"."${table}" (${quotedCols}) VALUES (${valuesSql}) ON CONFLICT ("id") DO UPDATE SET ${updateCols};`,
+              );
+            }
+          }
+          await writeUtf8ToFileHandle(fh, `${chunkLines.join("\n")}\n`, writeState);
+        });
+
+        dataHash.update("]", "utf8");
+        counts[table] = rowCount;
+        if (rowCount > 0) {
+          await writeUtf8ToFileHandle(fh, "\n", writeState);
+        }
+      }
+      dataHash.update("}", "utf8");
+      await writeUtf8ToFileHandle(fh, "COMMIT;\n", writeState);
+
+      checksum = dataHash.digest("hex");
+      const checksumBuf = Buffer.from(checksum, "utf8");
+      await fh.write(checksumBuf, 0, checksumBuf.length, checksumOffset);
+      totalBytes = writeState.bytesWritten;
+    } catch (err) {
+      await fh.close().catch(() => {});
+      await unlink(filepath).catch(() => {});
+      throw err;
+    }
+    await fh.close();
+  } else {
+    // JSON streaming backup: stream data section to a temp file first, compute exact SHA-256 of JSON.stringify(data), then emit final JSON file.
+    const tempDataPath = path.join(dir, `.${filename}.${randomUUID()}.data.tmp`);
+    const dataHash = createHash("sha256");
+    const dataWriteState = { bytesWritten: 0 };
+    const dataFh = await open(tempDataPath, "w");
+    try {
+      await writeUtf8ToFileHandle(dataFh, "{\n", dataWriteState);
+      dataHash.update("{", "utf8");
+
+      for (let tIdx = 0; tIdx < BACKUP_TABLES.length; tIdx += 1) {
+        const table = BACKUP_TABLES[tIdx];
+        dataHash.update(`${tIdx === 0 ? "" : ","}${JSON.stringify(table)}:[`, "utf8");
+        await writeUtf8ToFileHandle(dataFh, `    ${JSON.stringify(table)}: [`, dataWriteState);
+
+        let isFirstRow = true;
+        const rowCount = await fetchTableInBatches(table, 500, async (batchRows) => {
+          const prettyParts: string[] = [];
+          for (const row of batchRows) {
+            const compactRow = JSON.stringify(row);
+            dataHash.update(`${isFirstRow ? "" : ","}${compactRow}`, "utf8");
+            const indented = JSON.stringify(row, null, 2)
+              .split("\n")
+              .map((line) => `      ${line}`)
+              .join("\n");
+            prettyParts.push(`${isFirstRow ? "\n" : ",\n"}${indented}`);
+            isFirstRow = false;
+          }
+          await writeUtf8ToFileHandle(dataFh, prettyParts.join(""), dataWriteState);
+        });
+
+        dataHash.update("]", "utf8");
+        counts[table] = rowCount;
+        await writeUtf8ToFileHandle(
+          dataFh,
+          `${rowCount > 0 ? "\n    " : ""}]${tIdx < BACKUP_TABLES.length - 1 ? "," : ""}\n`,
+          dataWriteState,
+        );
+      }
+
+      dataHash.update("}", "utf8");
+      await writeUtf8ToFileHandle(dataFh, "  }", dataWriteState);
+      await dataFh.close();
+
+      checksum = dataHash.digest("hex");
+
+      const headerMeta = {
+        format: BACKUP_FORMAT,
+        version: BACKUP_VERSION,
+        createdAt,
+        createdBy: {
+          id: actor.id,
+          email: actor.email,
+          name: actor.name,
+        },
+        ...(cleanNotes ? { notes: cleanNotes } : {}),
+        source: "generated",
+        checksum,
+        counts,
+      };
+      const metaJson = JSON.stringify(headerMeta, null, 2);
+      const prefix = `${metaJson.slice(0, metaJson.lastIndexOf("}")).trimEnd()},\n  "data": `;
+
+      const ws = createWriteStream(filepath, { flags: "wx" });
+      await new Promise<void>((resolve, reject) => {
+        ws.write(prefix, "utf8", (err) => (err ? reject(err) : resolve()));
+      });
+      await new Promise<void>((resolve, reject) => {
+        const rs = createReadStream(tempDataPath, { highWaterMark: 64 * 1024 });
+        rs.on("error", reject);
+        ws.on("error", reject);
+        ws.on("finish", resolve);
+        rs.on("end", () => {
+          ws.end("\n}\n");
+        });
+        rs.pipe(ws, { end: false });
+      });
+
+      const finalStat = await stat(filepath);
+      totalBytes = finalStat.size;
+    } catch (err) {
+      await dataFh.close().catch(() => {});
+      await unlink(filepath).catch(() => {});
+      throw err;
+    } finally {
+      await unlink(tempDataPath).catch(() => {});
+    }
+  }
+
+  const totalRecords = Object.values(counts).reduce((s, n) => s + n, 0);
   await prisma.audit_logs
     .create({
       data: {
@@ -1581,65 +2536,133 @@ export async function createAndSaveBackup(
       console.warn("Audit log for backup creation failed:", err);
     });
 
-  const summary = summarizeArchive(
+  const summary: BackupSummary = {
     filename,
-    ext,
-    archive,
-    Buffer.byteLength(serialized, "utf8"),
-  );
+    fileFormat: ext,
+    createdAt,
+    createdBy: {
+      id: actor.id,
+      email: actor.email,
+      name: actor.name,
+    },
+    ...(cleanNotes ? { notes: cleanNotes } : {}),
+    source: "generated",
+    sizeBytes: totalBytes,
+    checksum,
+    totalRecords,
+    counts,
+  };
   await writeBackupMetaSidecar(summary);
   return summary;
 }
 
-export async function saveUploadedBackupPayload(
+function buildUploadedBackupFilename(originalFilename: string, ext: BackupFileFormat): string {
+  const baseSlug = originalFilename
+    .replace(/\.(sql|json)$/i, "")
+    .replace(/[^a-zA-Z0-9._-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 80);
+  const shortId = randomUUID().slice(0, 8);
+  return `${baseSlug || "uploaded-backup"}-${shortId}.${ext}`;
+}
+
+async function finalizeUploadedTempFile(
   input: {
-    filename: string;
-    sizeBytes: number;
-    buffer: Buffer;
+    tempPath: string;
+    originalFilename: string;
+    notes?: string;
   },
   actor: { id: string; email: string; name: string; role: string },
-  notes?: string,
 ): Promise<BackupSummary> {
-  if (input.sizeBytes <= 0 || input.sizeBytes > MAX_BACKUP_UPLOAD_BYTES) {
+  const fileStat = await stat(input.tempPath);
+  if (fileStat.size <= 0 || fileStat.size > MAX_BACKUP_UPLOAD_BYTES) {
     throw new Error("Backup file must be between 1 byte and 25 MB.");
   }
 
-  const lowerName = input.filename.toLowerCase();
+  const lowerName = input.originalFilename.toLowerCase();
   const isSql = lowerName.endsWith(".sql");
   const isJson = lowerName.endsWith(".json");
   if (!isSql && !isJson) {
     throw new Error("Only .sql or .json backup files are supported.");
   }
 
-  const cleanNotes = notes?.trim() ? notes.trim().slice(0, 200) : undefined;
-  let writeHeaderPrefix = "";
-  let writeBodyText = "";
+  const cleanNotes = input.notes?.trim() ? input.notes.trim().slice(0, 200) : undefined;
+  const ext: BackupFileFormat = isSql ? "sql" : "json";
+  const filename = buildUploadedBackupFilename(input.originalFilename, ext);
+  const dir = getBackupsDirectory();
+  await mkdir(dir, { recursive: true });
+  const filepath = getBackupFilePath(filename);
+
   let summaryWithoutMeta: Omit<BackupSummary, "filename" | "sizeBytes">;
+  let bytesWritten = 0;
 
   if (isSql) {
-    const rawText = decodeSqlBuffer(input.buffer);
-    const isAlemHeader = rawText.includes(SQL_BACKUP_HEADER);
-    const inspected = inspectSqlBackupSummary(rawText, {
-      sourceOverride: "uploaded",
-      notesOverride: cleanNotes,
-      actorEmail: isAlemHeader ? undefined : actor.email,
-      actorName: isAlemHeader ? undefined : actor.name,
-    });
-    summaryWithoutMeta = inspected;
+    const cleanTempPath = `${input.tempPath}.clean.utf8`;
+    try {
+      const normalized = await normalizeSqlFileToCleanUtf8(input.tempPath, cleanTempPath);
+      const sourceUtf8Path = normalized.path;
+      const sourceStat = await stat(sourceUtf8Path);
+      if (sourceStat.size <= 0 || sourceStat.size > MAX_BACKUP_UPLOAD_BYTES) {
+        throw new Error("Backup file must be between 1 byte and 25 MB.");
+      }
 
-    if (!isAlemHeader) {
-      const noteLine = cleanNotes
-        ? `-- Notes: ${sanitizeCommentValue(cleanNotes)}\n`
-        : "";
-      writeHeaderPrefix =
-        `-- Source: uploaded\n` +
-        `-- CreatedByEmail: ${sanitizeCommentValue(actor.email)}\n` +
-        `-- CreatedByName: ${sanitizeCommentValue(actor.name)}\n` +
-        noteLine;
+      const inspected = await inspectSqlFileSummaryStream(sourceUtf8Path, {
+        sourceOverride: "uploaded",
+        notesOverride: cleanNotes,
+        actorEmail: actor.email,
+        actorName: actor.name,
+      });
+
+      const isAlemHeader = inspected.isAlemSqlHeader;
+      const { isAlemSqlHeader: _ignored, ...rest } = inspected;
+      summaryWithoutMeta = {
+        ...rest,
+        createdBy: isAlemHeader
+          ? rest.createdBy
+          : {
+              id: rest.createdBy.id,
+              email: actor.email,
+              name: actor.name,
+            },
+      };
+
+      if (!isAlemHeader) {
+        const noteLine = cleanNotes
+          ? `-- Notes: ${sanitizeCommentValue(cleanNotes)}\n`
+          : "";
+        const writeHeaderPrefix =
+          `-- Source: uploaded\n` +
+          `-- CreatedByEmail: ${sanitizeCommentValue(actor.email)}\n` +
+          `-- CreatedByName: ${sanitizeCommentValue(actor.name)}\n` +
+          noteLine;
+
+        const ws = createWriteStream(filepath, { flags: "wx" });
+        try {
+          await new Promise<void>((resolve, reject) => {
+            ws.write(writeHeaderPrefix, "utf8", (err) =>
+              err ? reject(err) : resolve(),
+            );
+          });
+          await pipeline(
+            createReadStream(sourceUtf8Path, { highWaterMark: 64 * 1024 }),
+            ws,
+          );
+        } catch (err) {
+          ws.destroy();
+          await unlink(filepath).catch(() => {});
+          throw err;
+        }
+        bytesWritten = (await stat(filepath)).size;
+      } else {
+        await rename(sourceUtf8Path, filepath);
+        bytesWritten = (await stat(filepath)).size;
+      }
+    } finally {
+      await unlink(cleanTempPath).catch(() => {});
     }
-    writeBodyText = rawText;
   } else {
-    const rawText = input.buffer.toString("utf8").replace(/^\uFEFF/, "");
+    const rawBuffer = await readFile(input.tempPath);
+    const rawText = rawBuffer.toString("utf8").replace(/^\uFEFF/, "");
     let parsed: unknown;
     try {
       parsed = JSON.parse(rawText);
@@ -1654,7 +2677,7 @@ export async function saveUploadedBackupPayload(
         ? { notes: cleanNotes ?? validated.notes }
         : {}),
     };
-    writeBodyText = JSON.stringify(storedArchive, null, 2);
+    const writeBodyText = JSON.stringify(storedArchive, null, 2);
     const totalRecords = Object.values(storedArchive.counts).reduce(
       (s, n) => s + n,
       0,
@@ -1669,41 +2692,20 @@ export async function saveUploadedBackupPayload(
       totalRecords,
       counts: storedArchive.counts,
     };
-  }
 
-  const ext: BackupFileFormat = isSql ? "sql" : "json";
-  const baseSlug = input.filename
-    .replace(/\.(sql|json)$/i, "")
-    .replace(/[^a-zA-Z0-9._-]+/g, "-")
-    .replace(/^-+|-+$/g, "")
-    .slice(0, 80);
-  const shortId = randomUUID().slice(0, 8);
-  const filename = `${baseSlug || "uploaded-backup"}-${shortId}.${ext}`;
-
-  const dir = getBackupsDirectory();
-  await mkdir(dir, { recursive: true });
-  const filepath = getBackupFilePath(filename);
-
-  const fh = await open(filepath, "wx");
-  let bytesWritten = 0;
-  try {
-    if (writeHeaderPrefix) {
-      const hRes = await fh.write(writeHeaderPrefix, undefined, "utf8");
-      bytesWritten += hRes.bytesWritten;
+    const fh = await open(filepath, "wx");
+    try {
+      const bRes = await fh.write(writeBodyText, undefined, "utf8");
+      bytesWritten = bRes.bytesWritten;
+    } finally {
+      await fh.close();
     }
-    const bRes = await fh.write(writeBodyText, undefined, "utf8");
-    bytesWritten += bRes.bytesWritten;
-  } finally {
-    await fh.close();
   }
 
   const summary: BackupSummary = {
     ...summaryWithoutMeta,
     filename,
-    sizeBytes:
-      bytesWritten ||
-      Buffer.byteLength(writeHeaderPrefix, "utf8") +
-        Buffer.byteLength(writeBodyText, "utf8"),
+    sizeBytes: bytesWritten,
   };
   await writeBackupMetaSidecar(summary);
 
@@ -1723,6 +2725,42 @@ export async function saveUploadedBackupPayload(
     });
 
   return summary;
+}
+
+export async function saveUploadedBackupPayload(
+  input: {
+    filename: string;
+    sizeBytes: number;
+    buffer: Buffer;
+  },
+  actor: { id: string; email: string; name: string; role: string },
+  notes?: string,
+): Promise<BackupSummary> {
+  if (input.sizeBytes <= 0 || input.sizeBytes > MAX_BACKUP_UPLOAD_BYTES) {
+    throw new Error("Backup file must be between 1 byte and 25 MB.");
+  }
+
+  const lowerName = input.filename.toLowerCase();
+  if (!lowerName.endsWith(".sql") && !lowerName.endsWith(".json")) {
+    throw new Error("Only .sql or .json backup files are supported.");
+  }
+
+  const stageDir = path.resolve(getBackupsDirectory(), ".chunks", randomUUID());
+  await mkdir(stageDir, { recursive: true });
+  const tempPath = path.join(stageDir, "payload.tmp");
+  try {
+    await writeFile(tempPath, input.buffer);
+    return await finalizeUploadedTempFile(
+      {
+        tempPath,
+        originalFilename: input.filename,
+        notes,
+      },
+      actor,
+    );
+  } finally {
+    await rm(stageDir, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function saveUploadedBackupFile(
@@ -1840,65 +2878,105 @@ export async function finalizeChunkedBackupUpload(
 
   const sessionDir = getChunkSessionDirectory(input.uploadId);
   try {
-    const parts: Buffer[] = [];
+    const chunkFiles: string[] = [];
     let totalWireBytes = 0;
     for (let i = 0; i < input.totalChunks; i += 1) {
       const chunkFile = path.join(
         sessionDir,
         `chunk-${String(i).padStart(4, "0")}.part`,
       );
-      let part: Buffer;
+      let chunkStat;
       try {
-        part = await readFile(chunkFile);
+        chunkStat = await stat(chunkFile);
       } catch {
         throw new Error(`Missing uploaded chunk ${i + 1} of ${input.totalChunks}.`);
       }
-      totalWireBytes += part.byteLength;
+      totalWireBytes += chunkStat.size;
       if (totalWireBytes > MAX_BACKUP_UPLOAD_BYTES + 64 * 1024) {
         throw new Error("Backup file must be between 1 byte and 25 MB.");
       }
-      parts.push(part);
+      chunkFiles.push(chunkFile);
     }
 
-    let buffer: Buffer;
-    {
-      const combined = Buffer.concat(parts, totalWireBytes);
-      parts.length = 0;
-      if (input.encoding === "gzip") {
-        try {
-          buffer = gunzipSync(combined, {
-            maxOutputLength: MAX_BACKUP_UPLOAD_BYTES + 1024,
-          });
-        } catch (err) {
-          const code =
-            err && typeof err === "object" ? (err as { code?: string }).code : "";
-          const msg = err instanceof Error ? err.message.toLowerCase() : "";
-          if (
-            code === "ERR_BUFFER_TOO_LARGE" ||
-            msg.includes("output length") ||
-            msg.includes("too large")
-          ) {
-            throw new Error("Backup file exceeds the 25 MB limit.");
-          }
-          throw new Error("Compressed backup payload is invalid or corrupted.");
+    const assembledPath = path.join(sessionDir, "assembled.tmp");
+    const chunkReadable = Readable.from(
+      (async function* () {
+        for (const chunkFile of chunkFiles) {
+          yield await readFile(chunkFile);
         }
-      } else {
-        buffer = combined;
+      })(),
+    );
+
+    let outputBytes = 0;
+    const byteLimiter = new Transform({
+      transform(chunk: Buffer, _enc, callback) {
+        outputBytes += chunk.byteLength;
+        if (outputBytes > MAX_BACKUP_UPLOAD_BYTES) {
+          callback(new Error("Backup file exceeds the 25 MB limit."));
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+
+    if (input.encoding === "gzip") {
+      try {
+        await pipeline(
+          chunkReadable,
+          createGunzip(),
+          byteLimiter,
+          createWriteStream(assembledPath),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "";
+        if (msg.includes("25 MB")) {
+          throw new Error("Backup file exceeds the 25 MB limit.");
+        }
+        throw new Error("Compressed backup payload is invalid or corrupted.");
       }
+    } else {
+      await pipeline(
+        chunkReadable,
+        byteLimiter,
+        createWriteStream(assembledPath),
+      );
     }
 
-    return await saveUploadedBackupPayload(
+    return await finalizeUploadedTempFile(
       {
-        filename: input.filename,
-        sizeBytes: buffer.byteLength,
-        buffer,
+        tempPath: assembledPath,
+        originalFilename: input.filename,
+        notes: input.notes,
       },
       actor,
-      input.notes,
     );
   } finally {
     await rm(sessionDir, { recursive: true, force: true }).catch(() => {});
   }
+}
+
+export async function openBackupDownloadStream(filename: string): Promise<{
+  filepath: string;
+  stream: ReadableStream<Uint8Array>;
+  sizeBytes: number;
+  fileFormat: BackupFileFormat;
+  contentType: string;
+}> {
+  const filepath = getBackupFilePath(filename);
+  const fileStat = await stat(filepath);
+  const fileFormat = getBackupFileFormat(filename);
+  const nodeStream = createReadStream(filepath, { highWaterMark: 64 * 1024 });
+  const webStream = Readable.toWeb(nodeStream) as ReadableStream<Uint8Array>;
+  return {
+    filepath,
+    stream: webStream,
+    sizeBytes: fileStat.size,
+    fileFormat,
+    contentType:
+      fileFormat === "sql"
+        ? "application/sql; charset=utf-8"
+        : "application/json; charset=utf-8",
+  };
 }
 
 export async function readBackupFile(filename: string): Promise<{
@@ -1974,7 +3052,13 @@ export async function restoreFromBackupFile(
   filename: string,
   actor: { id: string; role: string },
 ): Promise<{ restoredCounts: Record<string, number> }> {
-  const { archive } = await readBackupFile(filename);
+  const filepath = getBackupFilePath(filename);
+  const fileFormat = getBackupFileFormat(filename);
+  const archive =
+    fileFormat === "sql"
+      ? await parseSqlBackupFromFile(filepath, { skipChecksum: true })
+      : validateBackupArchive(JSON.parse(await readFile(filepath, "utf8")));
+  const restoredCounts = { ...archive.counts };
   const { data } = archive;
 
   await prisma.$transaction(async (tx) => {
@@ -2049,6 +3133,7 @@ export async function restoreFromBackupFile(
         staffIdMap.set(id, id);
       }
     }
+    data.staff_profiles = [];
 
     // 1. catalog_items
     {
@@ -2058,6 +3143,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.catalog_items = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2108,6 +3194,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.inventory = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2160,6 +3247,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.prescriptions = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2205,6 +3293,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.uploaded_prescriptions = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2247,6 +3336,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.customer_orders = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2300,6 +3390,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.pharmacy_orders = [];
       const toCreate: any[] = [];
       const toUpdate: Array<{ id: string; data: any }> = [];
       for (const [id, raw] of deduped) {
@@ -2343,6 +3434,7 @@ export async function restoreFromBackupFile(
         const id = String(raw.id ?? "");
         if (id) deduped.set(id, raw);
       }
+      data.completed_sales = [];
       const resolveStaffFk = (rawStaffId: unknown): string | null => {
         if (!rawStaffId) return null;
         const s = String(rawStaffId);
@@ -2405,5 +3497,5 @@ export async function restoreFromBackupFile(
     });
   }, { maxWait: 15000, timeout: 120000 });
 
-  return { restoredCounts: archive.counts };
+  return { restoredCounts };
 }
