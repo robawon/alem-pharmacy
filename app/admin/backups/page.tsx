@@ -91,6 +91,10 @@ async function compressFileWithGzip(file: File): Promise<Uint8Array | null> {
   }
 }
 
+function waitMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
   const text = await response.text();
   try {
@@ -101,6 +105,13 @@ async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
         success: false,
         message:
           "Backup file is too large for the server proxy (HTTP 413). Keep files under 25 MB.",
+      };
+    }
+    if (response.status === 503) {
+      return {
+        success: false,
+        message:
+          "The server is temporarily unavailable (HTTP 503) — it may still be starting or updating. Please wait a few seconds and try again.",
       };
     }
     if (response.status === 502 || response.status === 504) {
@@ -137,9 +148,27 @@ export default function AdminBackupsPage() {
   const loadBackups = useCallback(async () => {
     setLoading(true);
     try {
-      const response = await fetch("/api/admin/backups", { cache: "no-store" });
-      const result = await parseJsonSafe(response);
-      if (!response.ok || !result.success) {
+      let response: Response | null = null;
+      let result: Record<string, any> = {};
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) {
+          await waitMs(attempt * 800);
+        }
+        try {
+          response = await fetch("/api/admin/backups", { cache: "no-store" });
+          result = await parseJsonSafe(response);
+          if (
+            response.status !== 502 &&
+            response.status !== 503 &&
+            response.status !== 504
+          ) {
+            break;
+          }
+        } catch (err) {
+          if (attempt === 2) throw err;
+        }
+      }
+      if (!response || !response.ok || !result.success) {
         throw new Error(result.message || "Unable to load saved backups.");
       }
       setBackups(Array.isArray(result.data) ? result.data : []);
@@ -262,6 +291,8 @@ export default function AdminBackupsPage() {
         multipartNetworkError !== null ||
         (response !== null &&
           (response.status === 502 ||
+            response.status === 503 ||
+            response.status === 504 ||
             response.status === 413 ||
             response.status === 415));
 
@@ -274,19 +305,38 @@ export default function AdminBackupsPage() {
         if (payloadBytes.byteLength <= MAX_JSON_FALLBACK_BYTES) {
           const encoding = useCompressed ? "gzip-base64" : "base64";
           const content = uint8ArrayToBase64(payloadBytes);
-          const fallbackRes = await fetch("/api/admin/backups", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-              action: "upload",
-              filename: selectedFile.name,
-              encoding,
-              content,
-              notes: trimmedNotes,
-            }),
+          const jsonBody = JSON.stringify({
+            action: "upload",
+            filename: selectedFile.name,
+            encoding,
+            content,
+            notes: trimmedNotes,
           });
-          response = fallbackRes;
-          result = await parseJsonSafe(fallbackRes);
+          for (let attempt = 0; attempt < 2; attempt += 1) {
+            await waitMs(attempt === 0 ? 900 : 1500);
+            const fallbackRes = await fetch("/api/admin/backups", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: jsonBody,
+            });
+            response = fallbackRes;
+            result = await parseJsonSafe(fallbackRes);
+            if (
+              fallbackRes.status !== 502 &&
+              fallbackRes.status !== 503 &&
+              fallbackRes.status !== 504
+            ) {
+              break;
+            }
+          }
+        } else if (response && (response.status === 503 || response.status === 502)) {
+          await waitMs(1200);
+          const retryRes = await fetch("/api/admin/backups", {
+            method: "POST",
+            body: form,
+          });
+          response = retryRes;
+          result = await parseJsonSafe(retryRes);
         } else if (multipartNetworkError) {
           throw multipartNetworkError;
         }
