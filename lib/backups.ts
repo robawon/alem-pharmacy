@@ -1,6 +1,6 @@
 import "server-only";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdir, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readdir, readFile, rm, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { gunzipSync } from "node:zlib";
 import { prisma } from "@/lib/prisma";
@@ -1077,8 +1077,10 @@ export function inspectSqlBackupSummary(
     throw new Error("Backup .sql file cannot contain binary null bytes.");
   }
 
-  const normalized = rawSql.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const headerMeta = extractSqlHeaderMetadata(normalized);
+  let pos = rawSql.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const headerMeta = extractSqlHeaderMetadata(
+    pos > 0 ? rawSql.slice(pos, Math.min(rawSql.length, 8192)) : rawSql,
+  );
   const tableSet = new Set<string>(BACKUP_TABLES);
   const counts: Record<keyof BackupDataTables, number> = {
     catalog_items: 0,
@@ -1095,18 +1097,21 @@ export function inspectSqlBackupSummary(
 
   // Lightweight single-pass line scan for COPY blocks while collecting non-COPY SQL slices
   const nonCopyChunks: string[] = [];
-  let nonCopyStart = 0;
-  let pos = 0;
-  const len = normalized.length;
+  let nonCopyStart = pos;
+  const len = rawSql.length;
 
   while (pos < len) {
-    const nl = normalized.indexOf("\n", pos);
-    const lineEnd = nl === -1 ? len : nl;
-    const line = normalized.slice(pos, lineEnd);
+    const nl = rawSql.indexOf("\n", pos);
+    const rawLineEnd = nl === -1 ? len : nl;
+    const lineEnd =
+      rawLineEnd > pos && rawSql.charCodeAt(rawLineEnd - 1) === 13
+        ? rawLineEnd - 1
+        : rawLineEnd;
+    const line = rawSql.slice(pos, lineEnd);
 
     // Strip psql meta-commands like \restrict / \unrestrict / \connect
     if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
-      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
       pos = nl === -1 ? len : nl + 1;
       nonCopyStart = pos;
       continue;
@@ -1116,16 +1121,20 @@ export function inspectSqlBackupSummary(
       /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
     );
     if (copyMatch) {
-      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
       const tableName = stripIdentifierQuotes(copyMatch[1]);
       const isSupportedTable = tableSet.has(tableName);
       if (isSupportedTable) recognizedTableStatements += 1;
 
       pos = nl === -1 ? len : nl + 1;
       while (pos < len) {
-        const nextNl = normalized.indexOf("\n", pos);
-        const dataEnd = nextNl === -1 ? len : nextNl;
-        const dataLine = normalized.slice(pos, dataEnd);
+        const nextNl = rawSql.indexOf("\n", pos);
+        const rawDataEnd = nextNl === -1 ? len : nextNl;
+        const dataEnd =
+          rawDataEnd > pos && rawSql.charCodeAt(rawDataEnd - 1) === 13
+            ? rawDataEnd - 1
+            : rawDataEnd;
+        const dataLine = rawSql.slice(pos, dataEnd);
         pos = nextNl === -1 ? len : nextNl + 1;
         if (dataLine.trim() === "\\.") break;
         if (isSupportedTable && dataLine !== "") {
@@ -1139,7 +1148,7 @@ export function inspectSqlBackupSummary(
     pos = nl === -1 ? len : nl + 1;
   }
   if (nonCopyStart < len) {
-    nonCopyChunks.push(normalized.slice(nonCopyStart));
+    nonCopyChunks.push(rawSql.slice(nonCopyStart));
   }
 
   const nonCopySql = nonCopyChunks.length <= 1 ? (nonCopyChunks[0] ?? "") : nonCopyChunks.join("");
@@ -1191,8 +1200,10 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
     throw new Error("Backup .sql file cannot contain binary null bytes.");
   }
 
-  const normalized = rawSql.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n");
-  const headerMeta = extractSqlHeaderMetadata(normalized);
+  let pos = rawSql.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const headerMeta = extractSqlHeaderMetadata(
+    pos > 0 ? rawSql.slice(pos, Math.min(rawSql.length, 8192)) : rawSql,
+  );
 
   const data = createEmptyTables();
   const tableSet = new Set<string>(BACKUP_TABLES);
@@ -1200,17 +1211,20 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
 
   // 1. Extract COPY ... FROM stdin; blocks first before stripping comments
   const nonCopyChunks: string[] = [];
-  let nonCopyStart = 0;
-  let pos = 0;
-  const len = normalized.length;
+  let nonCopyStart = pos;
+  const len = rawSql.length;
 
   while (pos < len) {
-    const nl = normalized.indexOf("\n", pos);
-    const lineEnd = nl === -1 ? len : nl;
-    const line = normalized.slice(pos, lineEnd);
+    const nl = rawSql.indexOf("\n", pos);
+    const rawLineEnd = nl === -1 ? len : nl;
+    const lineEnd =
+      rawLineEnd > pos && rawSql.charCodeAt(rawLineEnd - 1) === 13
+        ? rawLineEnd - 1
+        : rawLineEnd;
+    const line = rawSql.slice(pos, lineEnd);
 
     if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
-      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
       pos = nl === -1 ? len : nl + 1;
       nonCopyStart = pos;
       continue;
@@ -1220,7 +1234,7 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
       /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
     );
     if (copyMatch) {
-      if (pos > nonCopyStart) nonCopyChunks.push(normalized.slice(nonCopyStart, pos));
+      if (pos > nonCopyStart) nonCopyChunks.push(rawSql.slice(nonCopyStart, pos));
       const tableName = stripIdentifierQuotes(copyMatch[1]);
       const cols = copyMatch[2]
         ? copyMatch[2].split(",").map(stripIdentifierQuotes)
@@ -1232,9 +1246,13 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
 
       pos = nl === -1 ? len : nl + 1;
       while (pos < len) {
-        const nextNl = normalized.indexOf("\n", pos);
-        const dataEnd = nextNl === -1 ? len : nextNl;
-        const dataLine = normalized.slice(pos, dataEnd);
+        const nextNl = rawSql.indexOf("\n", pos);
+        const rawDataEnd = nextNl === -1 ? len : nextNl;
+        const dataEnd =
+          rawDataEnd > pos && rawSql.charCodeAt(rawDataEnd - 1) === 13
+            ? rawDataEnd - 1
+            : rawDataEnd;
+        const dataLine = rawSql.slice(pos, dataEnd);
         pos = nextNl === -1 ? len : nextNl + 1;
         if (dataLine.trim() === "\\.") break;
         if (isSupportedTable && dataLine !== "") {
@@ -1254,7 +1272,7 @@ export function parseSqlBackup(rawSql: string): BackupArchive {
     pos = nl === -1 ? len : nl + 1;
   }
   if (nonCopyStart < len) {
-    nonCopyChunks.push(normalized.slice(nonCopyStart));
+    nonCopyChunks.push(rawSql.slice(nonCopyStart));
   }
 
   // 2. Parse INSERT INTO statements
@@ -1594,7 +1612,8 @@ export async function saveUploadedBackupPayload(
   }
 
   const cleanNotes = notes?.trim() ? notes.trim().slice(0, 200) : undefined;
-  let serialized: string;
+  let writeHeaderPrefix = "";
+  let writeBodyText = "";
   let summaryWithoutMeta: Omit<BackupSummary, "filename" | "sizeBytes">;
 
   if (isSql) {
@@ -1608,19 +1627,17 @@ export async function saveUploadedBackupPayload(
     });
     summaryWithoutMeta = inspected;
 
-    if (isAlemHeader) {
-      serialized = rawText;
-    } else {
+    if (!isAlemHeader) {
       const noteLine = cleanNotes
         ? `-- Notes: ${sanitizeCommentValue(cleanNotes)}\n`
         : "";
-      serialized =
+      writeHeaderPrefix =
         `-- Source: uploaded\n` +
         `-- CreatedByEmail: ${sanitizeCommentValue(actor.email)}\n` +
         `-- CreatedByName: ${sanitizeCommentValue(actor.name)}\n` +
-        noteLine +
-        rawText;
+        noteLine;
     }
+    writeBodyText = rawText;
   } else {
     const rawText = input.buffer.toString("utf8").replace(/^\uFEFF/, "");
     let parsed: unknown;
@@ -1637,7 +1654,7 @@ export async function saveUploadedBackupPayload(
         ? { notes: cleanNotes ?? validated.notes }
         : {}),
     };
-    serialized = JSON.stringify(storedArchive, null, 2);
+    writeBodyText = JSON.stringify(storedArchive, null, 2);
     const totalRecords = Object.values(storedArchive.counts).reduce(
       (s, n) => s + n,
       0,
@@ -1666,12 +1683,27 @@ export async function saveUploadedBackupPayload(
   const dir = getBackupsDirectory();
   await mkdir(dir, { recursive: true });
   const filepath = getBackupFilePath(filename);
-  await writeFile(filepath, serialized, { encoding: "utf8", flag: "wx" });
+
+  const fh = await open(filepath, "wx");
+  let bytesWritten = 0;
+  try {
+    if (writeHeaderPrefix) {
+      const hRes = await fh.write(writeHeaderPrefix, undefined, "utf8");
+      bytesWritten += hRes.bytesWritten;
+    }
+    const bRes = await fh.write(writeBodyText, undefined, "utf8");
+    bytesWritten += bRes.bytesWritten;
+  } finally {
+    await fh.close();
+  }
 
   const summary: BackupSummary = {
     ...summaryWithoutMeta,
     filename,
-    sizeBytes: Buffer.byteLength(serialized, "utf8"),
+    sizeBytes:
+      bytesWritten ||
+      Buffer.byteLength(writeHeaderPrefix, "utf8") +
+        Buffer.byteLength(writeBodyText, "utf8"),
   };
   await writeBackupMetaSidecar(summary);
 
@@ -1828,28 +1860,31 @@ export async function finalizeChunkedBackupUpload(
       parts.push(part);
     }
 
-    const combined = Buffer.concat(parts, totalWireBytes);
     let buffer: Buffer;
-    if (input.encoding === "gzip") {
-      try {
-        buffer = gunzipSync(combined, {
-          maxOutputLength: MAX_BACKUP_UPLOAD_BYTES + 1024,
-        });
-      } catch (err) {
-        const code =
-          err && typeof err === "object" ? (err as { code?: string }).code : "";
-        const msg = err instanceof Error ? err.message.toLowerCase() : "";
-        if (
-          code === "ERR_BUFFER_TOO_LARGE" ||
-          msg.includes("output length") ||
-          msg.includes("too large")
-        ) {
-          throw new Error("Backup file exceeds the 25 MB limit.");
+    {
+      const combined = Buffer.concat(parts, totalWireBytes);
+      parts.length = 0;
+      if (input.encoding === "gzip") {
+        try {
+          buffer = gunzipSync(combined, {
+            maxOutputLength: MAX_BACKUP_UPLOAD_BYTES + 1024,
+          });
+        } catch (err) {
+          const code =
+            err && typeof err === "object" ? (err as { code?: string }).code : "";
+          const msg = err instanceof Error ? err.message.toLowerCase() : "";
+          if (
+            code === "ERR_BUFFER_TOO_LARGE" ||
+            msg.includes("output length") ||
+            msg.includes("too large")
+          ) {
+            throw new Error("Backup file exceeds the 25 MB limit.");
+          }
+          throw new Error("Compressed backup payload is invalid or corrupted.");
         }
-        throw new Error("Compressed backup payload is invalid or corrupted.");
+      } else {
+        buffer = combined;
       }
-    } else {
-      buffer = combined;
     }
 
     return await saveUploadedBackupPayload(

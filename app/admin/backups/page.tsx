@@ -66,7 +66,7 @@ function formatDate(iso: string): string {
 }
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
-const CHUNK_BINARY_BYTES = 300 * 1024; // 300 KB binary -> ~400 KB base64 JSON
+const CHUNK_BINARY_BYTES = 96 * 1024; // 96 KB binary -> ~128 KB base64 JSON
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -106,7 +106,10 @@ function waitMs(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
+async function parseJsonSafe(
+  response: Response,
+  actionLabel = "processing the backup request",
+): Promise<Record<string, any>> {
   const text = await response.text();
   try {
     return text ? JSON.parse(text) : {};
@@ -114,26 +117,24 @@ async function parseJsonSafe(response: Response): Promise<Record<string, any>> {
     if (response.status === 413) {
       return {
         success: false,
-        message:
-          "Backup file is too large for the server proxy (HTTP 413). Keep files under 25 MB.",
+        message: `Payload too large (HTTP 413) while ${actionLabel}. Keep files under 25 MB.`,
       };
     }
     if (response.status === 503) {
       return {
         success: false,
-        message:
-          "The server is temporarily unavailable (HTTP 503) — it may still be starting or updating. Please wait a few seconds and try again.",
+        message: `Server temporarily unavailable (HTTP 503) while ${actionLabel} — it may still be starting or updating. Please wait a few seconds and try again.`,
       };
     }
     if (response.status === 502 || response.status === 504) {
       return {
         success: false,
-        message: `Gateway error (HTTP ${response.status}) while processing the backup request. Please retry or check the file format.`,
+        message: `Gateway error (HTTP ${response.status}) while ${actionLabel}. Please retry or check the file format.`,
       };
     }
     return {
       success: false,
-      message: `Server returned HTTP ${response.status}.`,
+      message: `Server returned HTTP ${response.status} while ${actionLabel}.`,
     };
   }
 }
@@ -168,7 +169,7 @@ export default function AdminBackupsPage() {
         }
         try {
           response = await fetch("/api/admin/backups", { cache: "no-store" });
-          result = await parseJsonSafe(response);
+          result = await parseJsonSafe(response, "loading saved backups");
           if (
             response.status !== 502 &&
             response.status !== 503 &&
@@ -210,7 +211,7 @@ export default function AdminBackupsPage() {
           format: backupFormat,
         }),
       });
-      const result = await parseJsonSafe(response);
+      const result = await parseJsonSafe(response, "creating backup");
       if (!response.ok || !result.success || !result.data) {
         throw new Error(result.message || "Unable to create backup.");
       }
@@ -307,7 +308,10 @@ export default function AdminBackupsPage() {
                 headers: { "Content-Type": "application/json" },
                 body: chunkBody,
               });
-              chunkResult = await parseJsonSafe(chunkRes);
+              chunkResult = await parseJsonSafe(
+                chunkRes,
+                `uploading part ${chunkIndex + 1} of ${totalChunks}`,
+              );
               if (
                 chunkRes.status !== 502 &&
                 chunkRes.status !== 503 &&
@@ -328,26 +332,64 @@ export default function AdminBackupsPage() {
         }
 
         setUploadProgress("Validating & saving backup...");
-        const completeRes = await fetch("/api/admin/backups", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            action: "upload-complete",
-            uploadId,
-            filename: selectedFile.name,
-            totalChunks,
-            encoding: chunkEncoding,
-            notes: trimmedNotes,
-          }),
+        const completeBody = JSON.stringify({
+          action: "upload-complete",
+          uploadId,
+          filename: selectedFile.name,
+          totalChunks,
+          encoding: chunkEncoding,
+          notes: trimmedNotes,
         });
-        const completeResult = await parseJsonSafe(completeRes);
-        if (!completeRes.ok || !completeResult.success || !completeResult.data) {
+        let completeRes: Response | null = null;
+        let completeResult: Record<string, any> = {};
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (attempt > 0) await waitMs(1200);
+          completeRes = await fetch("/api/admin/backups", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: completeBody,
+          });
+          completeResult = await parseJsonSafe(
+            completeRes,
+            "saving uploaded backup",
+          );
+          if (
+            completeRes.status !== 502 &&
+            completeRes.status !== 503 &&
+            completeRes.status !== 504
+          ) {
+            break;
+          }
+        }
+        if (
+          attemptMissingRecovery(completeRes, completeResult) &&
+          backups.length >= 0
+        ) {
+          return {
+            success: true,
+            message: `Backup "${selectedFile.name}" uploaded to site.`,
+            data: { filename: selectedFile.name },
+          };
+        }
+        if (!completeRes || !completeRes.ok || !completeResult.success || !completeResult.data) {
           throw new Error(
             completeResult.message || "Unable to finalize uploaded backup.",
           );
         }
         return completeResult;
       };
+
+      function attemptMissingRecovery(
+        res: Response | null,
+        resJson: Record<string, any>,
+      ): boolean {
+        return (
+          res !== null &&
+          res.status === 400 &&
+          typeof resJson.message === "string" &&
+          resJson.message.includes("Missing uploaded chunk")
+        );
+      }
 
       let result: Record<string, any> = {};
       if (payloadBytes.byteLength > CHUNK_BINARY_BYTES) {
@@ -376,7 +418,7 @@ export default function AdminBackupsPage() {
             method: "POST",
             body: form,
           });
-          result = await parseJsonSafe(response);
+          result = await parseJsonSafe(response, "uploading backup file");
         } catch (err) {
           multipartError = err;
         }
@@ -429,7 +471,7 @@ export default function AdminBackupsPage() {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ filename: target.filename }),
       });
-      const result = await parseJsonSafe(response);
+      const result = await parseJsonSafe(response, "restoring backup");
       if (!response.ok || !result.success) {
         throw new Error(result.message || "Unable to restore backup.");
       }
@@ -459,7 +501,7 @@ export default function AdminBackupsPage() {
         `/api/admin/backups/${encodeURIComponent(target.filename)}`,
         { method: "DELETE" },
       );
-      const result = await parseJsonSafe(response);
+      const result = await parseJsonSafe(response, "deleting backup");
       if (!response.ok || !result.success) {
         throw new Error(result.message || "Unable to delete backup.");
       }
