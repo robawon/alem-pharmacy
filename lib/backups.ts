@@ -3076,23 +3076,79 @@ function toNullableFiniteNumber(value: unknown): number | null {
   return Number.isFinite(num) ? num : null;
 }
 
-function toValidDateIso(value: unknown, fallback = new Date()): string {
-  if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return value.toISOString();
+function formatSafeIso(date: Date): string | null {
+  if (Number.isNaN(date.getTime())) return null;
+  const year = date.getUTCFullYear();
+  if (year < 1 || year > 9999) return null;
+  const iso = date.toISOString();
+  return /^\d{4}-\d{2}-\d{2}T/.test(iso) ? iso : null;
+}
+
+function toPgDateString(value: unknown, fallback = new Date()): string {
+  const fallbackDate = `${String(fallback.getUTCFullYear()).padStart(4, "0")}-${String(
+    fallback.getUTCMonth() + 1,
+  ).padStart(2, "0")}-${String(fallback.getUTCDate()).padStart(2, "0")}`;
+
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return fallbackDate;
+    const year = value.getUTCFullYear();
+    if (year < 1 || year > 275760) return fallbackDate;
+    const month = String(value.getUTCMonth() + 1).padStart(2, "0");
+    const day = String(value.getUTCDate()).padStart(2, "0");
+    return `${String(year).padStart(4, "0")}-${month}-${day}`;
   }
+
   if (value !== null && value !== undefined && value !== "") {
-    const parsed = new Date(String(value));
+    const raw = String(value).trim();
+    const match = raw.match(/^(\d{1,6})-(\d{1,2})-(\d{1,2})(?:$|[T\s])/);
+    if (match) {
+      const year = Number(match[1]);
+      const month = Number(match[2]);
+      const day = Number(match[3]);
+      if (year >= 1 && year <= 275760 && month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+        const probe = new Date(0);
+        probe.setUTCFullYear(year, month - 1, day);
+        if (
+          probe.getUTCFullYear() === year &&
+          probe.getUTCMonth() === month - 1 &&
+          probe.getUTCDate() === day
+        ) {
+          return `${String(year).padStart(4, "0")}-${String(month).padStart(2, "0")}-${String(
+            day,
+          ).padStart(2, "0")}`;
+        }
+      }
+    }
+
+    const parsed = new Date(raw);
     if (!Number.isNaN(parsed.getTime())) {
-      return parsed.toISOString();
+      const year = parsed.getUTCFullYear();
+      if (year >= 1 && year <= 275760) {
+        const month = String(parsed.getUTCMonth() + 1).padStart(2, "0");
+        const day = String(parsed.getUTCDate()).padStart(2, "0");
+        return `${String(year).padStart(4, "0")}-${month}-${day}`;
+      }
     }
   }
-  return fallback.toISOString();
+
+  return fallbackDate;
+}
+
+function toValidDateIso(value: unknown, fallback = new Date()): string {
+  if (value instanceof Date) {
+    const safe = formatSafeIso(value);
+    if (safe) return safe;
+  } else if (value !== null && value !== undefined && value !== "") {
+    const safe = formatSafeIso(new Date(String(value)));
+    if (safe) return safe;
+  }
+  return formatSafeIso(fallback) ?? new Date().toISOString();
 }
 
 function toNullableValidDateIso(value: unknown): string | null {
   if (value === null || value === undefined || value === "") return null;
   const parsed = value instanceof Date ? value : new Date(String(value));
-  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+  return formatSafeIso(parsed);
 }
 
 function toNullableString(value: unknown): string | null {
@@ -3281,7 +3337,7 @@ async function bulkUpsertTableRows(
           ${String(raw.drug_name ?? "")},
           ${toNullableString(raw.category)},
           ${String(raw.batch_number ?? "")},
-          ${toValidDateIso(raw.expiry_date)}::date,
+          ${toPgDateString(raw.expiry_date)}::date,
           ${Math.round(toFiniteNumber(raw.safety_threshold, 50))}::integer,
           ${toFiniteNumber(raw.unit_price, 0)}::numeric,
           ${purchasePrice}::numeric,

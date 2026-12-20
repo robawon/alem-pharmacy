@@ -2,7 +2,7 @@ export function getSiteUrl(): string {
   const raw =
     process.env.APP_URL?.trim() ||
     process.env.NEXT_PUBLIC_APP_URL?.trim() ||
-    "https://alemparmacy.com";
+    "https://alempharmacy.com";
 
   try {
     const parsed = new URL(raw);
@@ -13,5 +13,5 @@ export function getSiteUrl(): string {
     // Fall back to default public origin if env var is malformed.
   }
 
-  return "https://alemparmacy.com";
+  return "https://alempharmacy.com";
 }
