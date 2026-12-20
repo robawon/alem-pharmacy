@@ -67,6 +67,27 @@ function formatDate(iso: string): string {
 
 const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 const CHUNK_BINARY_BYTES = 96 * 1024; // 96 KB binary -> ~128 KB base64 JSON
+const RESTORE_BATCH_LIMIT = 500;
+const RESTORE_TABLE_ORDER = [
+  "staff_profiles",
+  "catalog_items",
+  "inventory",
+  "prescriptions",
+  "uploaded_prescriptions",
+  "customer_orders",
+  "pharmacy_orders",
+  "completed_sales",
+] as const;
+const RESTORE_TABLE_LABELS: Record<(typeof RESTORE_TABLE_ORDER)[number], string> = {
+  staff_profiles: "staff profiles",
+  catalog_items: "catalog items",
+  inventory: "inventory",
+  prescriptions: "prescriptions",
+  uploaded_prescriptions: "uploaded prescriptions",
+  customer_orders: "customer orders",
+  pharmacy_orders: "pharmacy orders",
+  completed_sales: "completed sales",
+};
 
 function uint8ArrayToBase64(bytes: Uint8Array): string {
   const chunkSize = 0x8000;
@@ -145,6 +166,7 @@ export default function AdminBackupsPage() {
   const [creating, setCreating] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<string | null>(null);
+  const [restoreProgress, setRestoreProgress] = useState<string | null>(null);
   const [busyFilename, setBusyFilename] = useState<string | null>(null);
   const [notes, setNotes] = useState("");
   const [backupFormat, setBackupFormat] = useState<"sql" | "json">("sql");
@@ -472,20 +494,86 @@ export default function AdminBackupsPage() {
     setErrorMessage(null);
     setStatusMessage(null);
     setBusyFilename(target.filename);
+    setRestoreProgress("Starting restore...");
+
+    const postRestoreWithRetry = async (
+      payload: Record<string, unknown>,
+      actionLabel: string,
+    ): Promise<Record<string, any>> => {
+      let response: Response | null = null;
+      let result: Record<string, any> = {};
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attempt > 0) await waitMs(attempt * 1000);
+        try {
+          response = await fetch("/api/admin/backups/restore", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+          result = await parseJsonSafe(response, actionLabel);
+          if (
+            response.status !== 502 &&
+            response.status !== 503 &&
+            response.status !== 504
+          ) {
+            break;
+          }
+        } catch (err) {
+          if (attempt === 2) throw err;
+        }
+      }
+      if (!response || !response.ok || !result.success) {
+        throw new Error(result.message || `Failed while ${actionLabel}.`);
+      }
+      return result;
+    };
 
     try {
-      const response = await fetch("/api/admin/backups/restore", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ filename: target.filename }),
-      });
-      const result = await parseJsonSafe(response, "restoring backup");
-      if (!response.ok || !result.success) {
-        throw new Error(result.message || "Unable to restore backup.");
+      let staffIdMap: Record<string, string> = {};
+      let totalRestored = 0;
+
+      for (const table of RESTORE_TABLE_ORDER) {
+        const expectedCount = Number(target.counts?.[table] ?? 0);
+        if (expectedCount <= 0) continue;
+
+        let offset = 0;
+        const label = RESTORE_TABLE_LABELS[table];
+
+        while (true) {
+          const endRange = Math.min(offset + RESTORE_BATCH_LIMIT, expectedCount);
+          setRestoreProgress(
+            `Restoring ${label} (${offset + 1}–${endRange} of ${expectedCount})...`,
+          );
+          const result = await postRestoreWithRetry(
+            {
+              filename: target.filename,
+              table,
+              offset,
+              limit: RESTORE_BATCH_LIMIT,
+              staffIdMap,
+            },
+            `restoring ${label}`,
+          );
+          const batch = result.data ?? {};
+          if (batch.staffIdMap && typeof batch.staffIdMap === "object") {
+            staffIdMap = batch.staffIdMap;
+          }
+          const processed = Number(batch.processed ?? 0);
+          totalRestored += processed;
+          if (!batch.hasMore || processed === 0) break;
+          offset = Number(batch.nextOffset ?? offset + processed);
+        }
       }
 
+      setRestoreProgress("Finalizing restore...");
+      const finalResult = await postRestoreWithRetry(
+        { filename: target.filename, action: "finalize" },
+        "finalizing backup restore",
+      );
+
       setStatusMessage(
-        result.message || `Database restored from "${target.filename}".`,
+        finalResult.message ||
+          `Database restored from "${target.filename}" (${totalRestored} records processed).`,
       );
       setRestoreTarget(null);
     } catch (error) {
@@ -493,6 +581,7 @@ export default function AdminBackupsPage() {
         error instanceof Error ? error.message : "Unable to restore backup.",
       );
     } finally {
+      setRestoreProgress(null);
       setBusyFilename(null);
     }
   }
@@ -841,7 +930,7 @@ export default function AdminBackupsPage() {
       <Dialog
         open={Boolean(restoreTarget)}
         onOpenChange={(open) => {
-          if (!open) setRestoreTarget(null);
+          if (!open && !busyFilename) setRestoreTarget(null);
         }}
       >
         <DialogContent>
@@ -871,7 +960,7 @@ export default function AdminBackupsPage() {
               className="gap-2"
             >
               {busyFilename && <Loader2 className="h-4 w-4 animate-spin" />}
-              Confirm Restore
+              {busyFilename ? restoreProgress || "Restoring..." : "Confirm Restore"}
             </Button>
           </DialogFooter>
         </DialogContent>

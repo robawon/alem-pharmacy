@@ -17,6 +17,7 @@ import readline from "node:readline";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { createGunzip } from "node:zlib";
+import { Prisma } from "@/generated/prisma/client";
 import { prisma } from "@/lib/prisma";
 
 export const BACKUP_FORMAT = "alem-pharmacy-backup" as const;
@@ -3048,444 +3049,710 @@ async function createManyInChunks<T>(
   }
 }
 
-export async function restoreFromBackupFile(
+export const RESTORE_TABLES = [
+  "staff_profiles",
+  "catalog_items",
+  "inventory",
+  "prescriptions",
+  "uploaded_prescriptions",
+  "customer_orders",
+  "pharmacy_orders",
+  "completed_sales",
+] as const;
+
+export type RestoreTableName = (typeof RESTORE_TABLES)[number];
+
+const RESTORE_TABLE_SET = new Set<string>(RESTORE_TABLES);
+const BULK_UPSERT_BATCH_SIZE = 200;
+
+function toFiniteNumber(value: unknown, fallback = 0): number {
+  const num = Number(value);
+  return Number.isFinite(num) ? num : fallback;
+}
+
+function toNullableFiniteNumber(value: unknown): number | null {
+  if (value === null || value === undefined || value === "") return null;
+  const num = Number(value);
+  return Number.isFinite(num) ? num : null;
+}
+
+function toValidDateIso(value: unknown, fallback = new Date()): string {
+  if (value instanceof Date && !Number.isNaN(value.getTime())) {
+    return value.toISOString();
+  }
+  if (value !== null && value !== undefined && value !== "") {
+    const parsed = new Date(String(value));
+    if (!Number.isNaN(parsed.getTime())) {
+      return parsed.toISOString();
+    }
+  }
+  return fallback.toISOString();
+}
+
+function toNullableValidDateIso(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  const parsed = value instanceof Date ? value : new Date(String(value));
+  return Number.isNaN(parsed.getTime()) ? null : parsed.toISOString();
+}
+
+function toNullableString(value: unknown): string | null {
+  if (value === null || value === undefined || value === "") return null;
+  return String(value);
+}
+
+function toPgTextArraySql(value: unknown): Prisma.Sql {
+  const items = Array.isArray(value) ? value.map(String) : [];
+  if (items.length === 0) {
+    return Prisma.sql`ARRAY[]::text[]`;
+  }
+  return Prisma.sql`ARRAY[${Prisma.join(items)}]::text[]`;
+}
+
+function toJsonString(value: unknown, fallback: unknown): string {
+  try {
+    return JSON.stringify(value ?? fallback);
+  } catch {
+    return JSON.stringify(fallback);
+  }
+}
+
+function toNullableJsonString(value: unknown): string | null {
+  if (value === null || value === undefined) return null;
+  try {
+    return JSON.stringify(value);
+  } catch {
+    return null;
+  }
+}
+
+function dedupeRowsById(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const row of rows) {
+    const id = String(row.id ?? "").trim();
+    if (id) byId.set(id, row);
+  }
+  return Array.from(byId.values());
+}
+
+async function restoreStaffProfileRows(
+  rows: Record<string, unknown>[],
+  initialMap: Record<string, string>,
+): Promise<Record<string, string>> {
+  const staffIdMap = new Map<string, string>(Object.entries(initialMap));
+  if (rows.length === 0) {
+    return Object.fromEntries(staffIdMap);
+  }
+
+  const existingStaffRows = await prisma.staff_profiles.findMany({
+    select: { id: true, email: true },
+  });
+  const knownStaffIds = new Set(existingStaffRows.map((s) => s.id));
+  const existingStaffByEmail = new Map(
+    existingStaffRows.map((s) => [s.email.trim().toLowerCase(), s.id]),
+  );
+
+  for (const raw of rows) {
+    const id = String(raw.id ?? "").trim();
+    const email = String(raw.email ?? "").trim().toLowerCase();
+    if (!id || !email) continue;
+
+    const existingById = knownStaffIds.has(id);
+    const existingIdForEmail = existingStaffByEmail.get(email);
+
+    if (existingById) {
+      await prisma.staff_profiles.update({
+        where: { id },
+        data: {
+          name: String(raw.name ?? "Staff"),
+          avatar_url: toNullableString(raw.avatar_url),
+        },
+      });
+      staffIdMap.set(id, id);
+    } else if (existingIdForEmail) {
+      await prisma.staff_profiles.update({
+        where: { id: existingIdForEmail },
+        data: {
+          name: String(raw.name ?? "Staff"),
+          avatar_url: toNullableString(raw.avatar_url),
+        },
+      });
+      staffIdMap.set(id, existingIdForEmail);
+    } else {
+      await prisma.staff_profiles.create({
+        data: {
+          id,
+          name: String(raw.name ?? "Staff"),
+          email,
+          role: String(raw.role ?? "customer"),
+          status: String(raw.status ?? "active"),
+          joined_at: new Date(toValidDateIso(raw.joined_at)),
+          is_verified: Boolean(raw.is_verified),
+          is_active: raw.is_active !== false,
+          avatar_url: toNullableString(raw.avatar_url),
+        },
+      });
+      knownStaffIds.add(id);
+      existingStaffByEmail.set(email, id);
+      staffIdMap.set(id, id);
+    }
+  }
+
+  return Object.fromEntries(staffIdMap);
+}
+
+async function bulkUpsertTableRows(
+  table: Exclude<RestoreTableName, "staff_profiles">,
+  rawRows: Record<string, unknown>[],
+  staffIdMapObj: Record<string, string>,
+): Promise<number> {
+  const rows = dedupeRowsById(rawRows);
+  if (rows.length === 0) return 0;
+
+  const staffIdMap = new Map<string, string>(Object.entries(staffIdMapObj));
+  let knownStaffIds: Set<string> | null = null;
+  if (table === "completed_sales") {
+    const staffRows = await prisma.staff_profiles.findMany({
+      select: { id: true },
+    });
+    knownStaffIds = new Set(staffRows.map((s) => s.id));
+  }
+
+  const resolveStaffFk = (rawStaffId: unknown): string | null => {
+    if (!rawStaffId || !knownStaffIds) return null;
+    const s = String(rawStaffId);
+    const mapped = staffIdMap.get(s) ?? s;
+    return knownStaffIds.has(mapped) ? mapped : null;
+  };
+
+  for (let i = 0; i < rows.length; i += BULK_UPSERT_BATCH_SIZE) {
+    const chunk = rows.slice(i, i + BULK_UPSERT_BATCH_SIZE);
+
+    if (table === "catalog_items") {
+      const valueRows = chunk.map((raw) => {
+        const id = String(raw.id);
+        const purchasePrice = toNullableFiniteNumber(raw.purchase_price);
+        return Prisma.sql`(
+          ${id},
+          ${String(raw.drug_name ?? "")},
+          ${String(raw.generic_name ?? "")},
+          ${String(raw.dosage ?? "")},
+          ${String(raw.category ?? "otc")},
+          ${Boolean(raw.is_rx)}::boolean,
+          ${toFiniteNumber(raw.unit_price, 0)}::numeric,
+          ${purchasePrice}::numeric,
+          ${toNullableString(raw.brand_name)},
+          ${toNullableString(raw.active_ingredient)},
+          ${toNullableString(raw.manufacturer)},
+          ${toNullableString(raw.barcode)},
+          ${Math.round(toFiniteNumber(raw.quantity, 0))}::integer,
+          ${Boolean(raw.in_stock)}::boolean,
+          ${toNullableString(raw.image_url)},
+          ${toValidDateIso(raw.created_at)}::timestamptz
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."catalog_items" (
+          "id", "drug_name", "generic_name", "dosage", "category", "is_rx",
+          "unit_price", "purchase_price", "brand_name", "active_ingredient",
+          "manufacturer", "barcode", "quantity", "in_stock", "image_url", "created_at"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "drug_name" = EXCLUDED."drug_name",
+          "generic_name" = EXCLUDED."generic_name",
+          "dosage" = EXCLUDED."dosage",
+          "category" = EXCLUDED."category",
+          "is_rx" = EXCLUDED."is_rx",
+          "unit_price" = EXCLUDED."unit_price",
+          "purchase_price" = EXCLUDED."purchase_price",
+          "brand_name" = EXCLUDED."brand_name",
+          "active_ingredient" = EXCLUDED."active_ingredient",
+          "manufacturer" = EXCLUDED."manufacturer",
+          "barcode" = EXCLUDED."barcode",
+          "quantity" = EXCLUDED."quantity",
+          "in_stock" = EXCLUDED."in_stock",
+          "image_url" = EXCLUDED."image_url"
+      `);
+    } else if (table === "inventory") {
+      const valueRows = chunk.map((raw) => {
+        const id = String(raw.id);
+        const purchasePrice = toNullableFiniteNumber(raw.purchase_price);
+        return Prisma.sql`(
+          ${id},
+          ${String(raw.drug_name ?? "")},
+          ${toNullableString(raw.category)},
+          ${String(raw.batch_number ?? "")},
+          ${toValidDateIso(raw.expiry_date)}::date,
+          ${Math.round(toFiniteNumber(raw.safety_threshold, 50))}::integer,
+          ${toFiniteNumber(raw.unit_price, 0)}::numeric,
+          ${purchasePrice}::numeric,
+          ${toNullableString(raw.generic_name)},
+          ${toNullableString(raw.brand_name)},
+          ${toNullableString(raw.strength)},
+          ${toNullableString(raw.dosage_form)},
+          ${toNullableString(raw.active_ingredient)},
+          ${toNullableString(raw.manufacturer)},
+          ${toNullableString(raw.barcode)},
+          ${Math.round(toFiniteNumber(raw.quantity, 0))}::integer,
+          ${Boolean(raw.quarantined)}::boolean,
+          ${toValidDateIso(raw.created_at)}::timestamptz
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."inventory" (
+          "id", "drug_name", "category", "batch_number", "expiry_date",
+          "safety_threshold", "unit_price", "purchase_price", "generic_name",
+          "brand_name", "strength", "dosage_form", "active_ingredient",
+          "manufacturer", "barcode", "quantity", "quarantined", "created_at"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "drug_name" = EXCLUDED."drug_name",
+          "category" = EXCLUDED."category",
+          "batch_number" = EXCLUDED."batch_number",
+          "expiry_date" = EXCLUDED."expiry_date",
+          "safety_threshold" = EXCLUDED."safety_threshold",
+          "unit_price" = EXCLUDED."unit_price",
+          "purchase_price" = EXCLUDED."purchase_price",
+          "generic_name" = EXCLUDED."generic_name",
+          "brand_name" = EXCLUDED."brand_name",
+          "strength" = EXCLUDED."strength",
+          "dosage_form" = EXCLUDED."dosage_form",
+          "active_ingredient" = EXCLUDED."active_ingredient",
+          "manufacturer" = EXCLUDED."manufacturer",
+          "barcode" = EXCLUDED."barcode",
+          "quantity" = EXCLUDED."quantity",
+          "quarantined" = EXCLUDED."quarantined"
+      `);
+    } else if (table === "prescriptions") {
+      const valueRows = chunk.map((raw) => {
+        const verifiedAt = toNullableValidDateIso(raw.verified_at);
+        const rejectedAt = toNullableValidDateIso(raw.rejected_at);
+        return Prisma.sql`(
+          ${String(raw.id)},
+          ${String(raw.patient_name ?? "")},
+          ${String(raw.doctor_name ?? "")},
+          ${toPgTextArraySql(raw.patient_history)},
+          ${String(raw.drug_name ?? "")},
+          ${toNullableString(raw.batch_id)},
+          ${String(raw.dosage ?? "")},
+          ${String(raw.prescription_text ?? "")},
+          ${toNullableString(raw.conflict_warning)},
+          ${String(raw.status ?? "pending")},
+          ${toNullableString(raw.rejection_reason)},
+          ${toValidDateIso(raw.created_at)}::timestamptz,
+          ${verifiedAt}::timestamptz,
+          ${rejectedAt}::timestamptz
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."prescriptions" (
+          "id", "patient_name", "doctor_name", "patient_history", "drug_name",
+          "batch_id", "dosage", "prescription_text", "conflict_warning",
+          "status", "rejection_reason", "created_at", "verified_at", "rejected_at"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "patient_name" = EXCLUDED."patient_name",
+          "doctor_name" = EXCLUDED."doctor_name",
+          "patient_history" = EXCLUDED."patient_history",
+          "drug_name" = EXCLUDED."drug_name",
+          "batch_id" = EXCLUDED."batch_id",
+          "dosage" = EXCLUDED."dosage",
+          "prescription_text" = EXCLUDED."prescription_text",
+          "conflict_warning" = EXCLUDED."conflict_warning",
+          "status" = EXCLUDED."status",
+          "rejection_reason" = EXCLUDED."rejection_reason",
+          "verified_at" = EXCLUDED."verified_at",
+          "rejected_at" = EXCLUDED."rejected_at"
+      `);
+    } else if (table === "uploaded_prescriptions") {
+      const valueRows = chunk.map((raw) => {
+        const mappedUserId = raw.user_id
+          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
+          : null;
+        return Prisma.sql`(
+          ${String(raw.id)},
+          ${String(raw.file_name ?? "")},
+          ${toNullableString(raw.file_url)},
+          ${String(raw.doctor_name ?? "")},
+          ${toNullableString(raw.target_drug_name)},
+          ${toNullableString(raw.patient_notes)},
+          ${String(raw.status ?? "pending_review")},
+          ${toValidDateIso(raw.uploaded_at)}::timestamptz,
+          ${mappedUserId},
+          ${Math.round(toFiniteNumber(raw.requested_quantity, 1))}::integer
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."uploaded_prescriptions" (
+          "id", "file_name", "file_url", "doctor_name", "target_drug_name",
+          "patient_notes", "status", "uploaded_at", "user_id", "requested_quantity"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "file_name" = EXCLUDED."file_name",
+          "file_url" = EXCLUDED."file_url",
+          "doctor_name" = EXCLUDED."doctor_name",
+          "target_drug_name" = EXCLUDED."target_drug_name",
+          "patient_notes" = EXCLUDED."patient_notes",
+          "status" = EXCLUDED."status",
+          "user_id" = EXCLUDED."user_id",
+          "requested_quantity" = EXCLUDED."requested_quantity"
+      `);
+    } else if (table === "customer_orders") {
+      const valueRows = chunk.map((raw) => {
+        const mappedUserId = raw.user_id
+          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
+          : null;
+        return Prisma.sql`(
+          ${String(raw.id)},
+          ${String(raw.patient_name ?? "")},
+          ${toPgTextArraySql(raw.items)},
+          ${Boolean(raw.is_rx)}::boolean,
+          ${String(raw.status ?? "placed")},
+          ${toValidDateIso(raw.created_at)}::timestamptz,
+          ${toValidDateIso(raw.updated_at)}::timestamptz,
+          ${Boolean(raw.pickup_ready)}::boolean,
+          ${toNullableString(raw.contact_full_name)},
+          ${toNullableString(raw.contact_phone)},
+          ${toNullableString(raw.contact_email)},
+          ${toNullableString(raw.contact_address)},
+          ${toNullableString(raw.contact_notes)},
+          ${toNullableString(raw.prescription_file_name)},
+          ${toNullableString(raw.prescription_notes)},
+          ${mappedUserId},
+          ${Boolean(raw.pharmacist_viewed)}::boolean
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."customer_orders" (
+          "id", "patient_name", "items", "is_rx", "status", "created_at",
+          "updated_at", "pickup_ready", "contact_full_name", "contact_phone",
+          "contact_email", "contact_address", "contact_notes",
+          "prescription_file_name", "prescription_notes", "user_id",
+          "pharmacist_viewed"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "patient_name" = EXCLUDED."patient_name",
+          "items" = EXCLUDED."items",
+          "is_rx" = EXCLUDED."is_rx",
+          "status" = EXCLUDED."status",
+          "updated_at" = EXCLUDED."updated_at",
+          "pickup_ready" = EXCLUDED."pickup_ready",
+          "contact_full_name" = EXCLUDED."contact_full_name",
+          "contact_phone" = EXCLUDED."contact_phone",
+          "contact_email" = EXCLUDED."contact_email",
+          "contact_address" = EXCLUDED."contact_address",
+          "contact_notes" = EXCLUDED."contact_notes",
+          "prescription_file_name" = EXCLUDED."prescription_file_name",
+          "prescription_notes" = EXCLUDED."prescription_notes",
+          "user_id" = EXCLUDED."user_id",
+          "pharmacist_viewed" = EXCLUDED."pharmacist_viewed"
+      `);
+    } else if (table === "pharmacy_orders") {
+      const valueRows = chunk.map((raw) => {
+        const receivedAt = toNullableValidDateIso(raw.received_at);
+        const completedAt = toNullableValidDateIso(raw.completed_at);
+        return Prisma.sql`(
+          ${String(raw.id)},
+          ${String(raw.patient_name ?? "")},
+          ${toJsonString(raw.items, [])}::jsonb,
+          ${toFiniteNumber(raw.subtotal, 0)}::numeric,
+          ${toFiniteNumber(raw.tax, 0)}::numeric,
+          ${toFiniteNumber(raw.total, 0)}::numeric,
+          ${String(raw.status ?? "pending_cashier")},
+          ${toNullableString(raw.created_by)},
+          ${toValidDateIso(raw.created_at)}::timestamptz,
+          ${toNullableString(raw.received_by)},
+          ${receivedAt}::timestamptz,
+          ${completedAt}::timestamptz,
+          ${toNullableString(raw.sale_id)},
+          ${Boolean(raw.pharmacist_viewed)}::boolean
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."pharmacy_orders" (
+          "id", "patient_name", "items", "subtotal", "tax", "total", "status",
+          "created_by", "created_at", "received_by", "received_at",
+          "completed_at", "sale_id", "pharmacist_viewed"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "patient_name" = EXCLUDED."patient_name",
+          "items" = EXCLUDED."items",
+          "subtotal" = EXCLUDED."subtotal",
+          "tax" = EXCLUDED."tax",
+          "total" = EXCLUDED."total",
+          "status" = EXCLUDED."status",
+          "created_by" = EXCLUDED."created_by",
+          "received_by" = EXCLUDED."received_by",
+          "received_at" = EXCLUDED."received_at",
+          "completed_at" = EXCLUDED."completed_at",
+          "sale_id" = EXCLUDED."sale_id",
+          "pharmacist_viewed" = EXCLUDED."pharmacist_viewed"
+      `);
+    } else if (table === "completed_sales") {
+      const valueRows = chunk.map((raw) => {
+        const discountJson = toNullableJsonString(raw.discount);
+        return Prisma.sql`(
+          ${String(raw.id)},
+          ${toJsonString(raw.items, [])}::jsonb,
+          ${toFiniteNumber(raw.subtotal, 0)}::numeric,
+          ${discountJson}::jsonb,
+          ${toFiniteNumber(raw.discount_amount, 0)}::numeric,
+          ${toFiniteNumber(raw.tax, 0)}::numeric,
+          ${toFiniteNumber(raw.total, 0)}::numeric,
+          ${String(raw.payment_method ?? "cash")},
+          ${toFiniteNumber(raw.amount_tendered, 0)}::numeric,
+          ${toFiniteNumber(raw.change_due, 0)}::numeric,
+          ${toValidDateIso(raw.timestamp)}::timestamptz,
+          ${resolveStaffFk(raw.salesperson_id)},
+          ${resolveStaffFk(raw.cashier_id)}
+        )`;
+      });
+      await prisma.$executeRaw(Prisma.sql`
+        INSERT INTO "public"."completed_sales" (
+          "id", "items", "subtotal", "discount", "discount_amount", "tax",
+          "total", "payment_method", "amount_tendered", "change_due",
+          "timestamp", "salesperson_id", "cashier_id"
+        ) VALUES ${Prisma.join(valueRows)}
+        ON CONFLICT ("id") DO UPDATE SET
+          "items" = EXCLUDED."items",
+          "subtotal" = EXCLUDED."subtotal",
+          "discount" = EXCLUDED."discount",
+          "discount_amount" = EXCLUDED."discount_amount",
+          "tax" = EXCLUDED."tax",
+          "total" = EXCLUDED."total",
+          "payment_method" = EXCLUDED."payment_method",
+          "amount_tendered" = EXCLUDED."amount_tendered",
+          "change_due" = EXCLUDED."change_due",
+          "salesperson_id" = EXCLUDED."salesperson_id",
+          "cashier_id" = EXCLUDED."cashier_id"
+      `);
+    }
+  }
+
+  return rows.length;
+}
+
+export async function parseSqlSingleTableSliceFromFile(
+  filepath: string,
+  targetTable: RestoreTableName,
+  offset: number,
+  limit: number,
+): Promise<{ rows: Record<string, unknown>[]; hasMore: boolean }> {
+  const safeOffset = Math.max(0, Math.floor(offset));
+  const safeLimit = Math.max(1, Math.min(2000, Math.floor(limit)));
+  const detected = await detectFileTextEncoding(filepath);
+  let scanPath = filepath;
+  let tempUtf8Path: string | null = null;
+
+  if (detected.encoding !== "utf8" || detected.skipBytes > 0) {
+    tempUtf8Path = `${filepath}.${randomUUID()}.utf8.tmp`;
+    await normalizeSqlFileToCleanUtf8(filepath, tempUtf8Path);
+    scanPath = tempUtf8Path;
+  }
+
+  const stream = createReadStream(scanPath, {
+    encoding: "utf8",
+    highWaterMark: 64 * 1024,
+  });
+  const rl = readline.createInterface({
+    input: stream,
+    crlfDelay: Infinity,
+  });
+
+  try {
+    const rows: Record<string, unknown>[] = [];
+    let matchedCount = 0;
+    let hasMore = false;
+    let inCopyBlock = false;
+    let isTargetCopy = false;
+    let copyCols: string[] = [];
+    const stmtState = createIncrementalStatementState();
+
+    const handleStatement = (stmt: string) => {
+      if (hasMore) return;
+      if (!/^INSERT\s+/i.test(stmt)) return;
+      const insertMatch = stmt.match(
+        /^INSERT\s+INTO\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]+)\))?\s+VALUES\s*([\s\S]+?)(?:\s+ON\s+CONFLICT[\s\S]*)?$/i,
+      );
+      if (!insertMatch) return;
+      const tableName = stripIdentifierQuotes(insertMatch[1]);
+      if (tableName !== targetTable) return;
+
+      const cols = insertMatch[2]
+        ? insertMatch[2].split(",").map(stripIdentifierQuotes)
+        : DEFAULT_TABLE_COLUMNS[targetTable];
+      const tuples = parseValuesTuples(insertMatch[3]);
+
+      for (const tuple of tuples) {
+        if (matchedCount >= safeOffset && rows.length < safeLimit) {
+          const rowObj: Record<string, unknown> = {};
+          for (let c = 0; c < cols.length && c < tuple.length; c += 1) {
+            rowObj[cols[c]] = tuple[c];
+          }
+          rows.push(normalizeRowForTable(targetTable, rowObj));
+        } else if (matchedCount >= safeOffset + safeLimit) {
+          hasMore = true;
+          return;
+        }
+        matchedCount += 1;
+      }
+    };
+
+    let lineIdx = 0;
+    for await (const rawLine of rl) {
+      if (hasMore) break;
+      if (rawLine.includes("\0")) {
+        throw new Error("Backup .sql file cannot contain binary null bytes.");
+      }
+
+      const line =
+        lineIdx === 0 && rawLine.charCodeAt(0) === 0xfeff
+          ? rawLine.slice(1)
+          : rawLine;
+      lineIdx += 1;
+
+      if (inCopyBlock) {
+        if (line.trim() === "\\.") {
+          inCopyBlock = false;
+          isTargetCopy = false;
+          copyCols = [];
+        } else if (isTargetCopy && line !== "") {
+          if (matchedCount >= safeOffset && rows.length < safeLimit) {
+            const fields = line.split("\t");
+            const rowObj: Record<string, unknown> = {};
+            for (let c = 0; c < copyCols.length && c < fields.length; c += 1) {
+              rowObj[copyCols[c]] = unescapeCopyField(fields[c]);
+            }
+            rows.push(normalizeRowForTable(targetTable, rowObj));
+          } else if (matchedCount >= safeOffset + safeLimit) {
+            hasMore = true;
+            break;
+          }
+          matchedCount += 1;
+        }
+        continue;
+      }
+
+      if (/^\s*\\(restrict|unrestrict|connect)\b/i.test(line)) {
+        continue;
+      }
+
+      const copyMatch = line.match(
+        /^\s*COPY\s+(?:(?:"?[a-zA-Z0-9_]+"?\.)?"?([a-zA-Z0-9_]+)"?)\s*(?:\(([^)]*)\))?\s+FROM\s+stdin\s*;\s*$/i,
+      );
+      if (copyMatch) {
+        flushIncrementalStatementState(stmtState, handleStatement);
+        if (hasMore) break;
+        const tableName = stripIdentifierQuotes(copyMatch[1]);
+        if (tableName === targetTable) {
+          isTargetCopy = true;
+          copyCols = copyMatch[2]
+            ? copyMatch[2].split(",").map(stripIdentifierQuotes)
+            : DEFAULT_TABLE_COLUMNS[targetTable];
+        } else {
+          isTargetCopy = false;
+          copyCols = [];
+        }
+        inCopyBlock = true;
+        continue;
+      }
+
+      feedSqlLineToStatements(`${line}\n`, stmtState, handleStatement);
+    }
+
+    if (!hasMore) {
+      flushIncrementalStatementState(stmtState, handleStatement);
+    }
+
+    return { rows, hasMore };
+  } finally {
+    rl.close();
+    stream.destroy();
+    if (tempUtf8Path) {
+      await unlink(tempUtf8Path).catch(() => {});
+    }
+  }
+}
+
+export async function restoreBackupTableBatch(
   filename: string,
-  actor: { id: string; role: string },
-): Promise<{ restoredCounts: Record<string, number> }> {
+  options: {
+    table: string;
+    offset?: number;
+    limit?: number;
+    staffIdMap?: Record<string, string>;
+  },
+): Promise<{
+  table: RestoreTableName;
+  offset: number;
+  processed: number;
+  hasMore: boolean;
+  nextOffset: number;
+  staffIdMap?: Record<string, string>;
+}> {
+  if (!RESTORE_TABLE_SET.has(options.table)) {
+    throw new Error("Unsupported table for backup restore.");
+  }
+  const table = options.table as RestoreTableName;
+  const offset = Math.max(0, Math.floor(Number(options.offset ?? 0)));
+  const limit = Math.max(
+    1,
+    Math.min(1000, Math.floor(Number(options.limit ?? 500))),
+  );
   const filepath = getBackupFilePath(filename);
   const fileFormat = getBackupFileFormat(filename);
-  const archive =
-    fileFormat === "sql"
-      ? await parseSqlBackupFromFile(filepath, { skipChecksum: true })
-      : validateBackupArchive(JSON.parse(await readFile(filepath, "utf8")));
-  const restoredCounts = { ...archive.counts };
-  const { data } = archive;
 
-  await prisma.$transaction(async (tx) => {
-    const staffIdMap = new Map<string, string>();
-    const [
-      existingStaffRows,
-      existingCatalogRows,
-      existingInventoryRows,
-      existingPrescriptionRows,
-      existingUploadedPrescriptionRows,
-      existingCustomerOrderRows,
-      existingPharmacyOrderRows,
-      existingCompletedSaleRows,
-    ] = await Promise.all([
-      tx.staff_profiles.findMany({ select: { id: true, email: true } }),
-      tx.catalog_items.findMany({ select: { id: true } }),
-      tx.inventory.findMany({ select: { id: true } }),
-      tx.prescriptions.findMany({ select: { id: true } }),
-      tx.uploaded_prescriptions.findMany({ select: { id: true } }),
-      tx.customer_orders.findMany({ select: { id: true } }),
-      tx.pharmacy_orders.findMany({ select: { id: true } }),
-      tx.completed_sales.findMany({ select: { id: true } }),
-    ]);
-
-    const knownStaffIds = new Set(existingStaffRows.map((s) => s.id));
-    const existingStaffByEmail = new Map(
-      existingStaffRows.map((s) => [s.email.trim().toLowerCase(), s.id]),
+  let rows: Record<string, unknown>[];
+  let hasMore: boolean;
+  if (fileFormat === "sql") {
+    const slice = await parseSqlSingleTableSliceFromFile(
+      filepath,
+      table,
+      offset,
+      limit,
     );
+    rows = slice.rows;
+    hasMore = slice.hasMore;
+  } else {
+    const raw = await readFile(filepath, "utf8");
+    const archive = validateBackupArchive(JSON.parse(raw));
+    const tableRows = archive.data[table] ?? [];
+    rows = tableRows.slice(offset, offset + limit);
+    hasMore = tableRows.length > offset + limit;
+  }
 
-    for (const raw of data.staff_profiles) {
-      const id = String(raw.id ?? "").trim();
-      const email = String(raw.email ?? "").trim().toLowerCase();
-      if (!id || !email) continue;
+  const incomingStaffMap =
+    options.staffIdMap && typeof options.staffIdMap === "object"
+      ? options.staffIdMap
+      : {};
 
-      const existingById = knownStaffIds.has(id);
-      const existingIdForEmail = existingStaffByEmail.get(email);
+  if (table === "staff_profiles") {
+    const nextStaffMap = await restoreStaffProfileRows(rows, incomingStaffMap);
+    return {
+      table,
+      offset,
+      processed: rows.length,
+      hasMore,
+      nextOffset: offset + rows.length,
+      staffIdMap: nextStaffMap,
+    };
+  }
 
-      if (existingById) {
-        await tx.staff_profiles.update({
-          where: { id },
-          data: {
-            name: String(raw.name ?? "Staff"),
-            avatar_url: raw.avatar_url ? String(raw.avatar_url) : null,
-          },
-        });
-        staffIdMap.set(id, id);
-      } else if (existingIdForEmail) {
-        await tx.staff_profiles.update({
-          where: { id: existingIdForEmail },
-          data: {
-            name: String(raw.name ?? "Staff"),
-            avatar_url: raw.avatar_url ? String(raw.avatar_url) : null,
-          },
-        });
-        staffIdMap.set(id, existingIdForEmail);
-      } else {
-        await tx.staff_profiles.create({
-          data: {
-            id,
-            name: String(raw.name ?? "Staff"),
-            email,
-            role: String(raw.role ?? "customer"),
-            status: String(raw.status ?? "active"),
-            joined_at: raw.joined_at ? new Date(String(raw.joined_at)) : new Date(),
-            is_verified: Boolean(raw.is_verified),
-            is_active: raw.is_active !== false,
-            avatar_url: raw.avatar_url ? String(raw.avatar_url) : null,
-          },
-        });
-        knownStaffIds.add(id);
-        existingStaffByEmail.set(email, id);
-        staffIdMap.set(id, id);
-      }
-    }
-    data.staff_profiles = [];
+  const processed = await bulkUpsertTableRows(table, rows, incomingStaffMap);
+  return {
+    table,
+    offset,
+    processed,
+    hasMore,
+    nextOffset: offset + rows.length,
+  };
+}
 
-    // 1. catalog_items
-    {
-      const existingSet = new Set(existingCatalogRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.catalog_items) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.catalog_items = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const base = {
-          drug_name: String(raw.drug_name ?? ""),
-          generic_name: String(raw.generic_name ?? ""),
-          dosage: String(raw.dosage ?? ""),
-          category: String(raw.category ?? "otc"),
-          is_rx: Boolean(raw.is_rx),
-          unit_price: Number(raw.unit_price ?? 0),
-          purchase_price:
-            raw.purchase_price !== null && raw.purchase_price !== undefined
-              ? Number(raw.purchase_price)
-              : null,
-          brand_name: raw.brand_name ? String(raw.brand_name) : null,
-          active_ingredient: raw.active_ingredient
-            ? String(raw.active_ingredient)
-            : null,
-          manufacturer: raw.manufacturer ? String(raw.manufacturer) : null,
-          barcode: raw.barcode ? String(raw.barcode) : null,
-          quantity: Number(raw.quantity ?? 0),
-          in_stock: Boolean(raw.in_stock),
-          image_url: raw.image_url ? String(raw.image_url) : null,
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.catalog_items.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.catalog_items.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 2. inventory
-    {
-      const existingSet = new Set(existingInventoryRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.inventory) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.inventory = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const base = {
-          drug_name: String(raw.drug_name ?? ""),
-          category: raw.category ? String(raw.category) : null,
-          batch_number: String(raw.batch_number ?? ""),
-          expiry_date: raw.expiry_date ? new Date(String(raw.expiry_date)) : new Date(),
-          safety_threshold: Number(raw.safety_threshold ?? 50),
-          unit_price: Number(raw.unit_price ?? 0),
-          purchase_price:
-            raw.purchase_price !== null && raw.purchase_price !== undefined
-              ? Number(raw.purchase_price)
-              : null,
-          generic_name: raw.generic_name ? String(raw.generic_name) : null,
-          brand_name: raw.brand_name ? String(raw.brand_name) : null,
-          strength: raw.strength ? String(raw.strength) : null,
-          dosage_form: raw.dosage_form ? String(raw.dosage_form) : null,
-          active_ingredient: raw.active_ingredient
-            ? String(raw.active_ingredient)
-            : null,
-          manufacturer: raw.manufacturer ? String(raw.manufacturer) : null,
-          barcode: raw.barcode ? String(raw.barcode) : null,
-          quantity: Number(raw.quantity ?? 0),
-          quarantined: Boolean(raw.quarantined),
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.inventory.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.inventory.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 3. prescriptions
-    {
-      const existingSet = new Set(existingPrescriptionRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.prescriptions) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.prescriptions = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const base = {
-          patient_name: String(raw.patient_name ?? ""),
-          doctor_name: String(raw.doctor_name ?? ""),
-          patient_history: Array.isArray(raw.patient_history)
-            ? raw.patient_history.map(String)
-            : [],
-          drug_name: String(raw.drug_name ?? ""),
-          batch_id: raw.batch_id ? String(raw.batch_id) : null,
-          dosage: String(raw.dosage ?? ""),
-          prescription_text: String(raw.prescription_text ?? ""),
-          conflict_warning: raw.conflict_warning ? String(raw.conflict_warning) : null,
-          status: String(raw.status ?? "pending"),
-          rejection_reason: raw.rejection_reason ? String(raw.rejection_reason) : null,
-          verified_at: raw.verified_at ? new Date(String(raw.verified_at)) : null,
-          rejected_at: raw.rejected_at ? new Date(String(raw.rejected_at)) : null,
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.prescriptions.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.prescriptions.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 4. uploaded_prescriptions
-    {
-      const existingSet = new Set(existingUploadedPrescriptionRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.uploaded_prescriptions) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.uploaded_prescriptions = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const mappedUserId = raw.user_id
-          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
-          : null;
-        const base = {
-          file_name: String(raw.file_name ?? ""),
-          file_url: raw.file_url ? String(raw.file_url) : null,
-          doctor_name: String(raw.doctor_name ?? ""),
-          target_drug_name: raw.target_drug_name ? String(raw.target_drug_name) : null,
-          patient_notes: raw.patient_notes ? String(raw.patient_notes) : null,
-          status: String(raw.status ?? "pending_review"),
-          user_id: mappedUserId,
-          requested_quantity: Number(raw.requested_quantity ?? 1),
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            uploaded_at: raw.uploaded_at ? new Date(String(raw.uploaded_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.uploaded_prescriptions.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.uploaded_prescriptions.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 5. customer_orders
-    {
-      const existingSet = new Set(existingCustomerOrderRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.customer_orders) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.customer_orders = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const mappedUserId = raw.user_id
-          ? staffIdMap.get(String(raw.user_id)) ?? String(raw.user_id)
-          : null;
-        const base = {
-          patient_name: String(raw.patient_name ?? ""),
-          items: Array.isArray(raw.items) ? raw.items.map(String) : [],
-          is_rx: Boolean(raw.is_rx),
-          status: String(raw.status ?? "placed"),
-          updated_at: raw.updated_at ? new Date(String(raw.updated_at)) : new Date(),
-          pickup_ready: Boolean(raw.pickup_ready),
-          contact_full_name: raw.contact_full_name ? String(raw.contact_full_name) : null,
-          contact_phone: raw.contact_phone ? String(raw.contact_phone) : null,
-          contact_email: raw.contact_email ? String(raw.contact_email) : null,
-          contact_address: raw.contact_address ? String(raw.contact_address) : null,
-          contact_notes: raw.contact_notes ? String(raw.contact_notes) : null,
-          prescription_file_name: raw.prescription_file_name
-            ? String(raw.prescription_file_name)
-            : null,
-          prescription_notes: raw.prescription_notes
-            ? String(raw.prescription_notes)
-            : null,
-          user_id: mappedUserId,
-          pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.customer_orders.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.customer_orders.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 6. pharmacy_orders
-    {
-      const existingSet = new Set(existingPharmacyOrderRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.pharmacy_orders) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.pharmacy_orders = [];
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const base = {
-          patient_name: String(raw.patient_name ?? ""),
-          items: (raw.items ?? []) as any,
-          subtotal: Number(raw.subtotal ?? 0),
-          tax: Number(raw.tax ?? 0),
-          total: Number(raw.total ?? 0),
-          status: String(raw.status ?? "pending_cashier"),
-          created_by: raw.created_by ? String(raw.created_by) : null,
-          received_by: raw.received_by ? String(raw.received_by) : null,
-          received_at: raw.received_at ? new Date(String(raw.received_at)) : null,
-          completed_at: raw.completed_at ? new Date(String(raw.completed_at)) : null,
-          sale_id: raw.sale_id ? String(raw.sale_id) : null,
-          pharmacist_viewed: Boolean(raw.pharmacist_viewed),
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({ id, data: base });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            created_at: raw.created_at ? new Date(String(raw.created_at)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.pharmacy_orders.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.pharmacy_orders.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    // 7. completed_sales
-    {
-      const existingSet = new Set(existingCompletedSaleRows.map((r) => r.id));
-      const deduped = new Map<string, Record<string, unknown>>();
-      for (const raw of data.completed_sales) {
-        const id = String(raw.id ?? "");
-        if (id) deduped.set(id, raw);
-      }
-      data.completed_sales = [];
-      const resolveStaffFk = (rawStaffId: unknown): string | null => {
-        if (!rawStaffId) return null;
-        const s = String(rawStaffId);
-        const mapped = staffIdMap.get(s) ?? s;
-        return knownStaffIds.has(mapped) ? mapped : null;
-      };
-      const toCreate: any[] = [];
-      const toUpdate: Array<{ id: string; data: any }> = [];
-      for (const [id, raw] of deduped) {
-        const salespersonId = resolveStaffFk(raw.salesperson_id);
-        const cashierId = resolveStaffFk(raw.cashier_id);
-        const base = {
-          items: (raw.items ?? []) as any,
-          subtotal: Number(raw.subtotal ?? 0),
-          discount_amount: Number(raw.discount_amount ?? 0),
-          tax: Number(raw.tax ?? 0),
-          total: Number(raw.total ?? 0),
-          payment_method: String(raw.payment_method ?? "cash"),
-          amount_tendered: Number(raw.amount_tendered ?? 0),
-          change_due: Number(raw.change_due ?? 0),
-          salesperson_id: salespersonId,
-          cashier_id: cashierId,
-        };
-        if (existingSet.has(id)) {
-          toUpdate.push({
-            id,
-            data: {
-              ...base,
-              discount: (raw.discount ?? null) as any,
-            },
-          });
-        } else {
-          toCreate.push({
-            id,
-            ...base,
-            ...(raw.discount !== null && raw.discount !== undefined
-              ? { discount: raw.discount as any }
-              : {}),
-            timestamp: raw.timestamp ? new Date(String(raw.timestamp)) : new Date(),
-          });
-        }
-      }
-      await createManyInChunks(toCreate, 500, (chunk) =>
-        tx.completed_sales.createMany({ data: chunk, skipDuplicates: true }),
-      );
-      await runInChunks(toUpdate, 20, (item) =>
-        tx.completed_sales.update({ where: { id: item.id }, data: item.data }),
-      );
-    }
-
-    await tx.audit_logs.create({
+export async function finalizeBackupRestoreAuditLog(
+  filename: string,
+  actor: { id: string; role: string },
+): Promise<void> {
+  await prisma.audit_logs
+    .create({
       data: {
         action_type: "BACKUP_RESTORED",
         user_id: actor.id,
@@ -3494,8 +3761,39 @@ export async function restoreFromBackupFile(
         performed_by: isUuid(actor.id) ? actor.id : null,
         table_name: "backups",
       },
+    })
+    .catch((err) => {
+      console.warn("Audit log for backup restore failed:", err);
     });
-  }, { maxWait: 15000, timeout: 120000 });
+}
 
+export async function restoreFromBackupFile(
+  filename: string,
+  actor: { id: string; role: string },
+): Promise<{ restoredCounts: Record<string, number> }> {
+  const restoredCounts: Record<string, number> = {};
+  let staffIdMap: Record<string, string> = {};
+
+  for (const table of RESTORE_TABLES) {
+    let offset = 0;
+    let totalForTable = 0;
+    while (true) {
+      const res = await restoreBackupTableBatch(filename, {
+        table,
+        offset,
+        limit: 500,
+        staffIdMap,
+      });
+      if (res.staffIdMap) {
+        staffIdMap = res.staffIdMap;
+      }
+      totalForTable += res.processed;
+      if (!res.hasMore || res.processed === 0) break;
+      offset = res.nextOffset;
+    }
+    restoredCounts[table] = totalForTable;
+  }
+
+  await finalizeBackupRestoreAuditLog(filename, actor);
   return { restoredCounts };
 }

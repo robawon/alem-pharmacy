@@ -6,6 +6,8 @@ const PUBLIC_PATHS = [
   "/login",
   "/signup",
   "/reset-password",
+  "/robots.txt",
+  "/sitemap.xml",
   "/api/auth/login",
 ];
 const PASSWORD_CHANGE_ALLOWED_APIS = new Set([
@@ -110,6 +112,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };
