@@ -26,6 +26,23 @@ const NETWORK_SALE_ERROR_MSG =
 const NETWORK_MEDICINE_ERROR_MSG =
   "Network connection is unstable. The medicine was not confirmed as saved. Please check your internet connection and retry adding the medicine.";
 
+function formatSaleError(err: unknown): string {
+  if (err && typeof err === "object") {
+    const maybeStatus = (err as { status?: number }).status;
+    const message = err instanceof Error ? err.message.trim() : "";
+    if (
+      message &&
+      !/^failed to fetch$/i.test(message) &&
+      !/^load failed$/i.test(message) &&
+      !/^networkerror/i.test(message) &&
+      !(typeof maybeStatus === "number" && maybeStatus >= 500)
+    ) {
+      return message;
+    }
+  }
+  return NETWORK_SALE_ERROR_MSG;
+}
+
 /** A prescription document uploaded by a customer through the portal */
 export interface CustomerPrescriptionUpload {
   id: string;
@@ -602,7 +619,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       for (const batch of deductedBatches) {
         await restoreInventoryStock(batch.batchId, batch.amount).catch(console.error);
       }
-      alert(NETWORK_SALE_ERROR_MSG);
+      alert(formatSaleError(err));
       return false;
     } finally {
       saleInFlight.current = false;
@@ -708,7 +725,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       for (const batch of deductedBatches) {
         await restoreInventoryStock(batch.batchId, batch.amount).catch(console.error);
       }
-      alert(NETWORK_SALE_ERROR_MSG);
+      alert(formatSaleError(err));
       return false;
     }
   }, [cart, activeDiscount, addLog, currentUser]);
@@ -1296,7 +1313,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } else {
         setInPersonOrders(prev => prev.map(o => o.id === orderId ? { ...o, saleId: targetSaleId } : o));
       }
-      alert(NETWORK_SALE_ERROR_MSG);
+      alert(formatSaleError(err));
       return false;
     }
   }, [inPersonOrders, addLog, currentUser, staffProfiles]);

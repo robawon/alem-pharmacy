@@ -50,16 +50,58 @@ export async function PATCH(request: Request) {
     const b = await request.json();
     if (b.claimSaleId !== undefined) {
       if (!["admin", "cashier"].includes(session.role)) return NextResponse.json({ success: false, message: "Forbidden" }, { status: 403 });
-      const claimed = await prisma.pharmacy_orders.updateMany({
-        where: { id: String(b.id), status: "ready_for_checkout", sale_id: null },
-        data: { sale_id: String(b.claimSaleId) },
+      const orderId = String(b.id);
+      const claimId = String(b.claimSaleId);
+
+      // 1. Try claiming an order already in ready_for_checkout (preserves received_by/received_at)
+      let claimed = await prisma.pharmacy_orders.updateMany({
+        where: { id: orderId, status: "ready_for_checkout", sale_id: null },
+        data: { sale_id: claimId },
       });
-      return NextResponse.json({ success: true, claimed: claimed.count === 1 });
+
+      // 2. Allow cashier to atomically receive & claim a pending_cashier order in one step
+      if (claimed.count === 0) {
+        claimed = await prisma.pharmacy_orders.updateMany({
+          where: { id: orderId, status: "pending_cashier", sale_id: null },
+          data: {
+            status: "ready_for_checkout",
+            sale_id: claimId,
+            received_by: session.id,
+            received_at: new Date(),
+          },
+        });
+      }
+
+      if (claimed.count === 1) {
+        return NextResponse.json({ success: true, claimed: true });
+      }
+
+      const existing = await prisma.pharmacy_orders.findUnique({
+        where: { id: orderId },
+        select: { status: true, sale_id: true },
+      });
+      if (!existing) {
+        return NextResponse.json({ success: true, claimed: false, message: "Order not found." });
+      }
+      if (existing.status === "completed") {
+        return NextResponse.json({ success: true, claimed: false, message: "This order has already been completed." });
+      }
+      if (existing.status === "cancelled") {
+        return NextResponse.json({ success: true, claimed: false, message: "This order has been cancelled." });
+      }
+      if (existing.sale_id && existing.sale_id !== claimId) {
+        return NextResponse.json({ success: true, claimed: false, message: "This order is already being checked out. Please refresh and try again." });
+      }
+      return NextResponse.json({ success: true, claimed: false, message: "This order cannot be checked out right now." });
     }
     if (b.releaseSaleId !== undefined) {
       if (!["admin", "cashier"].includes(session.role)) return NextResponse.json({ success: false, message: "Forbidden" }, { status: 403 });
       const released = await prisma.pharmacy_orders.updateMany({
-        where: { id: String(b.id), status: "ready_for_checkout", sale_id: String(b.releaseSaleId) },
+        where: {
+          id: String(b.id),
+          status: { in: ["pending_cashier", "ready_for_checkout"] },
+          sale_id: String(b.releaseSaleId),
+        },
         data: { sale_id: null },
       });
       return NextResponse.json({ success: true, released: released.count === 1 });
@@ -70,7 +112,7 @@ export async function PATCH(request: Request) {
         const order = await tx.pharmacy_orders.findUnique({ where: { id: String(b.id) } });
         if (!order) throw new Error("Pharmacy order not found.");
         if (
-          !["ready_for_checkout", "completed"].includes(order.status) ||
+          !["pending_cashier", "ready_for_checkout", "completed"].includes(order.status) ||
           (order.sale_id !== null && order.sale_id !== String(b.sale_id))
         ) throw new Error("Pharmacy order cannot be completed in its current state.");
         const sale = await tx.completed_sales.findUnique({ where: { id: String(b.sale_id) } });
@@ -80,6 +122,8 @@ export async function PATCH(request: Request) {
           data: {
             status: "completed",
             sale_id: sale.id,
+            ...(order.received_by ? {} : { received_by: session.id }),
+            ...(order.received_at ? {} : { received_at: new Date() }),
             completed_at: b.completed_at ? new Date(b.completed_at) : new Date(),
           },
         });

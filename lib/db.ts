@@ -22,7 +22,9 @@ async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
   });
   const result = await response.json().catch(() => ({}));
   if (!response.ok || result.success === false) {
-    throw new Error(result.message || result.error || `Request failed: ${response.status}`);
+    const err = new Error(result.message || result.error || `Request failed: ${response.status}`) as Error & { status?: number };
+    err.status = response.status;
+    throw err;
   }
   return (Object.prototype.hasOwnProperty.call(result, "data") ? result.data : result) as T;
 }
@@ -298,11 +300,11 @@ export async function getPharmacyOrderSaleId(orderId: string): Promise<string | 
 
 export async function claimPharmacyOrder(orderId: string, saleId: string): Promise<{ claimed: boolean; error: string | null }> {
   try {
-    const result = await apiRequest<{ claimed: boolean }>("/api/pharmacy-orders", {
+    const result = await apiRequest<{ claimed: boolean; message?: string }>("/api/pharmacy-orders", {
       method: "PATCH",
       body: JSON.stringify({ id: orderId, claimSaleId: saleId }),
     });
-    return { claimed: result.claimed, error: null };
+    return { claimed: result.claimed, error: result.claimed ? null : (result.message || null) };
   } catch (error) {
     return { claimed: false, error: error instanceof Error ? error.message : "Unable to claim order" };
   }

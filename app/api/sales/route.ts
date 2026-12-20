@@ -28,6 +28,22 @@ export async function POST(request: Request) {
       where: { sale_id: String(b.id) },
       select: { created_by: true },
     });
+    const candidateSalespersonId = linkedOrder?.created_by ?? session.id;
+    let validSalespersonId: string | null = null;
+    if (candidateSalespersonId) {
+      const sp = await prisma.staff_profiles.findUnique({
+        where: { id: candidateSalespersonId },
+        select: { id: true },
+      });
+      validSalespersonId = sp?.id ?? null;
+    }
+    if (!validSalespersonId && session.id && session.id !== candidateSalespersonId) {
+      const spFallback = await prisma.staff_profiles.findUnique({
+        where: { id: session.id },
+        select: { id: true },
+      });
+      validSalespersonId = spFallback?.id ?? null;
+    }
     const sale = await prisma.completed_sales.create({
       data: {
         id: String(b.id),
@@ -41,7 +57,7 @@ export async function POST(request: Request) {
         amount_tendered: Number(b.amount_tendered ?? 0),
         change_due: Number(b.change_due ?? 0),
         timestamp: b.timestamp ? new Date(b.timestamp) : new Date(),
-        salesperson_id: linkedOrder?.created_by ?? session.id,
+        salesperson_id: validSalespersonId,
         cashier_id: session.role === "cashier" ? session.id : null,
       },
     });
