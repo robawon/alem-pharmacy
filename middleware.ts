@@ -8,6 +8,7 @@ const PUBLIC_PATHS = [
   "/reset-password",
   "/robots.txt",
   "/sitemap.xml",
+  "/googlec53fe8e337d6bb22.html",
   "/api/auth/login",
 ];
 const PASSWORD_CHANGE_ALLOWED_APIS = new Set([
@@ -112,6 +113,6 @@ export async function middleware(request: NextRequest) {
 
 export const config = {
   matcher: [
-    "/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
+    "/((?!_next/static|_next/image|favicon.ico|robots.txt|sitemap.xml|googlec53fe8e337d6bb22\\.html|.*\\.(?:svg|png|jpg|jpeg|gif|webp)$).*)",
   ],
 };
