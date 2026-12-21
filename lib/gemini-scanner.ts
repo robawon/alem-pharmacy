@@ -179,6 +179,43 @@ function extractCleanJsonText(rawText: string | undefined): string {
   return fenced ? fenced[1].trim() : trimmed;
 }
 
+const VISION_MODEL_FALLBACK_CHAIN: Array<{
+  model: string;
+  thinkingLevel?: "low" | "minimal";
+  delayBeforeMs: number;
+}> = [
+  { model: "gemini-4-hydrogen", thinkingLevel: "low", delayBeforeMs: 0 },
+  { model: "gemini-helium", thinkingLevel: "low", delayBeforeMs: 400 },
+  { model: "gemini-helium", thinkingLevel: "low", delayBeforeMs: 1000 },
+  { model: "gemini-3.5-flash-lite", delayBeforeMs: 600 },
+];
+
+function isTransientGeminiError(err: unknown): boolean {
+  const anyErr = err as { status?: number; code?: string | number; message?: string } | null;
+  const status = Number(anyErr?.status ?? anyErr?.code);
+  if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+    return true;
+  }
+  const msg = String(anyErr?.message ?? err ?? "").toLowerCase();
+  if (/\b(?:429|500|502|503|504)\b/.test(msg)) return true;
+  return (
+    msg.includes("high demand") ||
+    msg.includes("overloaded") ||
+    msg.includes("unavailable") ||
+    msg.includes("resource_exhausted") ||
+    msg.includes("rate limit") ||
+    msg.includes("try again later") ||
+    msg.includes("temporarily") ||
+    msg.includes("timeout") ||
+    msg.includes("etimedout") ||
+    msg.includes("econnreset")
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export async function analyzeMedicinePageWithGemini(input: {
   imageDataUrl: string;
   fileName: string;
@@ -204,30 +241,56 @@ export async function analyzeMedicinePageWithGemini(input: {
     textPromptParts.push(`Embedded PDF text hint:\n${input.embeddedText.slice(0, 6000)}`);
   }
 
-  const interaction = await ai.interactions.create({
-    model: "gemini-4-hydrogen",
-    system_instruction: SYSTEM_INSTRUCTION,
-    input: [
-      {
-        type: "image",
-        mime_type: mimeType,
-        data: base64,
-      },
-      {
-        type: "text",
-        text: textPromptParts.join("\n\n"),
-      },
-    ],
-    generation_config: {
-      thinking_level: "low",
-    },
-    response_format: {
-      type: "text",
-      mime_type: "application/json",
-      schema: EXTRACTION_SCHEMA,
-    },
-    store: false,
-  });
+  let interaction: Awaited<ReturnType<typeof ai.interactions.create>> | null = null;
+  let lastError: unknown = null;
+
+  for (const attempt of VISION_MODEL_FALLBACK_CHAIN) {
+    if (attempt.delayBeforeMs > 0) {
+      await sleep(attempt.delayBeforeMs);
+    }
+    try {
+      interaction = await ai.interactions.create({
+        model: attempt.model,
+        system_instruction: SYSTEM_INSTRUCTION,
+        input: [
+          {
+            type: "image",
+            mime_type: mimeType,
+            data: base64,
+          },
+          {
+            type: "text",
+            text: textPromptParts.join("\n\n"),
+          },
+        ],
+        ...(attempt.thinkingLevel
+          ? { generation_config: { thinking_level: attempt.thinkingLevel } }
+          : {}),
+        response_format: {
+          type: "text",
+          mime_type: "application/json",
+          schema: EXTRACTION_SCHEMA,
+        },
+        store: false,
+      });
+      break;
+    } catch (err) {
+      lastError = err;
+      if (!isTransientGeminiError(err)) {
+        throw err;
+      }
+      console.warn(
+        `[gemini-scanner] Transient error on ${attempt.model}, retrying/falling back:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
+
+  if (!interaction) {
+    throw lastError instanceof Error
+      ? lastError
+      : new Error("Vision OCR service is temporarily busy. Please try again shortly.");
+  }
 
   const rawJson = extractCleanJsonText(interaction.output_text);
   if (!rawJson) {
