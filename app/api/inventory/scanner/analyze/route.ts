@@ -24,13 +24,29 @@ const MAX_PAGES = 12;
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const VALID_CATEGORIES = new Set<string>(DRUG_CATEGORIES.map((c) => c.value));
 
+function safeExpiryDateString(value: unknown): string {
+  if (value === null || value === undefined) return "";
+  if (value instanceof Date) {
+    if (Number.isNaN(value.getTime())) return "";
+    const y = value.getUTCFullYear();
+    if (y < 1 || y > 9999) return "";
+    const m = String(value.getUTCMonth() + 1).padStart(2, "0");
+    const d = String(value.getUTCDate()).padStart(2, "0");
+    return `${String(y).padStart(4, "0")}-${m}-${d}`;
+  }
+  const str = String(value).trim();
+  if (!str) return "";
+  const match = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return match ? match[0] : "";
+}
+
 function mapDbInventory(r: any): StockBatch {
   return {
     id: r.id,
     drugName: r.drug_name,
     category: (r.category ?? undefined) as DrugCategory | undefined,
     batchNumber: r.batch_number,
-    expiryDate: r.expiry_date instanceof Date ? r.expiry_date.toISOString().slice(0, 10) : String(r.expiry_date),
+    expiryDate: safeExpiryDateString(r.expiry_date),
     safetyThreshold: r.safety_threshold,
     unitPrice: Number(r.unit_price),
     purchasePrice: r.purchase_price !== null && r.purchase_price !== undefined ? Number(r.purchase_price) : undefined,
@@ -105,7 +121,28 @@ export async function POST(request: Request) {
 
   try {
     const [rawInv, rawCat] = await Promise.all([
-      prisma.inventory.findMany({ orderBy: { created_at: "asc" } }),
+      prisma.$queryRaw<any[]>`
+        SELECT
+          id,
+          drug_name,
+          batch_number,
+          expiry_date::text AS expiry_date,
+          safety_threshold,
+          unit_price,
+          purchase_price,
+          category,
+          generic_name,
+          brand_name,
+          strength,
+          dosage_form,
+          active_ingredient,
+          manufacturer,
+          barcode,
+          quantity,
+          quarantined
+        FROM public.inventory
+        ORDER BY created_at ASC
+      `,
       prisma.catalog_items.findMany({ orderBy: { drug_name: "asc" } }),
     ]);
 
