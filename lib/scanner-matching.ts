@@ -62,9 +62,9 @@ export function normalizeAndValidateExpiry(raw: string): ExpiryEvaluation {
       }
     }
 
-    // DD/MM/YYYY or DD-MM-YYYY or YYYY/MM/DD
+    // YYYY/MM/DD, YYYY-MM-DD, YYYY.MM.DD
     if (!normalized) {
-      m = cleaned.match(/^(\d{4})[\/\-](\d{1,2})[\/\-](\d{1,2})$/);
+      m = cleaned.match(/^(\d{4})[\/\-\.](\d{1,2})[\/\-\.](\d{1,2})$/);
       if (m) {
         const month = Number(m[2]);
         const day = Number(m[3]);
@@ -74,11 +74,27 @@ export function normalizeAndValidateExpiry(raw: string): ExpiryEvaluation {
       }
     }
 
+    // DD/MM/YYYY or MM/DD/YYYY (supports /, -, .)
     if (!normalized) {
-      m = cleaned.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+      m = cleaned.match(/^(\d{1,2})[\/\-\.](\d{1,2})[\/\-\.](\d{4})$/);
       if (m) {
-        const day = Number(m[1]);
-        const month = Number(m[2]);
+        const first = Number(m[1]);
+        const second = Number(m[2]);
+        let day = 0;
+        let month = 0;
+        if (first >= 1 && first <= 12 && second > 12 && second <= 31) {
+          // Unambiguously MM/DD/YYYY (e.g. 05/31/2028)
+          month = first;
+          day = second;
+        } else if (first > 12 && first <= 31 && second >= 1 && second <= 12) {
+          // Unambiguously DD/MM/YYYY (e.g. 31/05/2028)
+          day = first;
+          month = second;
+        } else if (first >= 1 && first <= 12 && second >= 1 && second <= 12) {
+          // Ambiguous; default to DD/MM/YYYY
+          day = first;
+          month = second;
+        }
         if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
           normalized = `${m[3]}-${String(month).padStart(2, "0")}-${String(day).padStart(2, "0")}`;
         }
@@ -134,11 +150,18 @@ export function normalizeAndValidateExpiry(raw: string): ExpiryEvaluation {
   }
 
   // For YYYY-MM, treat expiry as end of that month
+  const dayNum = dStr ? Number(dStr) : 0;
   const parsedDate = dStr
-    ? new Date(Date.UTC(year, month - 1, Number(dStr), 23, 59, 59))
+    ? new Date(Date.UTC(year, month - 1, dayNum, 23, 59, 59))
     : new Date(Date.UTC(year, month, 0, 23, 59, 59));
 
-  if (Number.isNaN(parsedDate.getTime())) {
+  if (
+    Number.isNaN(parsedDate.getTime()) ||
+    (dStr &&
+      (parsedDate.getUTCFullYear() !== year ||
+        parsedDate.getUTCMonth() !== month - 1 ||
+        parsedDate.getUTCDate() !== dayNum))
+  ) {
     return {
       date: normalized,
       valid: false,

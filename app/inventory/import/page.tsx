@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
-import { createWorker } from "tesseract.js";
+import { createWorker, PSM } from "tesseract.js";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -249,9 +249,152 @@ function MedicineImportContent() {
 
   // ── 2. HYBRID VISION AI + LOCAL OCR EXECUTION ────────────────────────────
 
+  const preprocessImageForOCR = async (dataUrl: string): Promise<string> => {
+    try {
+      const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+        const el = new Image();
+        el.onload = () => resolve(el);
+        el.onerror = (e) => reject(e);
+        el.src = dataUrl;
+      });
+
+      const maxDim = 2200;
+      const minWidth = 1400;
+      const srcW = img.naturalWidth || img.width;
+      const srcH = img.naturalHeight || img.height;
+      if (!srcW || !srcH) return dataUrl;
+
+      let scale = 1;
+      const longest = Math.max(srcW, srcH);
+      if (longest > maxDim) {
+        scale = maxDim / longest;
+      } else if (srcW < minWidth) {
+        scale = Math.min(2.2, minWidth / srcW);
+      }
+
+      const w = Math.max(1, Math.round(srcW * scale));
+      const h = Math.max(1, Math.round(srcH * scale));
+      const canvas = document.createElement("canvas");
+      canvas.width = w;
+      canvas.height = h;
+      const ctx = canvas.getContext("2d");
+      if (!ctx) return dataUrl;
+
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(0, 0, w, h);
+      ctx.drawImage(img, 0, 0, w, h);
+
+      const imageData = ctx.getImageData(0, 0, w, h);
+      const data = imageData.data;
+      const lum = new Uint8Array(w * h);
+
+      for (let idx = 0, p = 0; idx < data.length; idx += 4, p++) {
+        // Weighted luminance gives crisp dark printed ink strong separation from light colored stamps
+        lum[p] = (data[idx] * 77 + data[idx + 1] * 150 + data[idx + 2] * 29) >> 8;
+      }
+
+      // Coarse local illumination estimation to flatten phone shadows and wash out light watermarks
+      const cell = 64;
+      const cols = Math.ceil(w / cell);
+      const rows = Math.ceil(h / cell);
+      const rawBg = new Float32Array(cols * rows);
+
+      for (let ry = 0; ry < rows; ry++) {
+        const y0 = ry * cell;
+        const y1 = Math.min(h, y0 + cell);
+        for (let cx = 0; cx < cols; cx++) {
+          const x0 = cx * cell;
+          const x1 = Math.min(w, x0 + cell);
+          const hist = new Uint32Array(256);
+          let count = 0;
+          // Sample every 4th pixel for fast background estimation
+          for (let y = y0; y < y1; y += 2) {
+            const rowOff = y * w;
+            for (let x = x0; x < x1; x += 2) {
+              hist[lum[rowOff + x]]++;
+              count++;
+            }
+          }
+          // Pick ~80th percentile brightness as local paper white level
+          const target = Math.floor(count * 0.8);
+          let acc = 0;
+          let p80 = 220;
+          for (let v = 0; v < 256; v++) {
+            acc += hist[v];
+            if (acc >= target) {
+              p80 = v;
+              break;
+            }
+          }
+          rawBg[ry * cols + cx] = Math.max(80, p80);
+        }
+      }
+
+      // 3x3 smooth across background grid
+      const bg = new Float32Array(cols * rows);
+      for (let ry = 0; ry < rows; ry++) {
+        for (let cx = 0; cx < cols; cx++) {
+          let sum = 0;
+          let cnt = 0;
+          for (let dy = -1; dy <= 1; dy++) {
+            for (let dx = -1; dx <= 1; dx++) {
+              const ny = ry + dy;
+              const nx = cx + dx;
+              if (ny >= 0 && ny < rows && nx >= 0 && nx < cols) {
+                sum += rawBg[ny * cols + nx];
+                cnt++;
+              }
+            }
+          }
+          bg[ry * cols + cx] = sum / cnt;
+        }
+      }
+
+      // Normalize luminance: keep crisp dark ink black, wash mid/light watermarks & shadows to white
+      const lowCut = 0.42;
+      const highCut = 0.76;
+      const invSpan = 1 / (highCut - lowCut);
+
+      for (let y = 0; y < h; y++) {
+        const ry = Math.min(rows - 1, (y / cell) | 0);
+        const rowOff = y * w;
+        const bgRow = ry * cols;
+        for (let x = 0; x < w; x++) {
+          const cx = Math.min(cols - 1, (x / cell) | 0);
+          const p = rowOff + x;
+          const norm = lum[p] / bg[bgRow + cx];
+          const out =
+            norm >= highCut
+              ? 255
+              : norm <= lowCut
+              ? 0
+              : Math.round((norm - lowCut) * invSpan * 255);
+          const idx = p << 2;
+          data[idx] = out;
+          data[idx + 1] = out;
+          data[idx + 2] = out;
+          data[idx + 3] = 255;
+        }
+      }
+
+      ctx.putImageData(imageData, 0, 0);
+      return canvas.toDataURL("image/png");
+    } catch {
+      return dataUrl;
+    }
+  };
+
   const runLocalBrowserOCR = async (targetPages: ScannerSourcePage[]) => {
     setOcrStatusText("Running Local OCR (pdfjs-dist + Tesseract) across pages...");
     const worker = await createWorker("eng");
+    try {
+      await worker.setParameters({
+        tessedit_pageseg_mode: PSM.SINGLE_BLOCK,
+        preserve_interword_spaces: "1",
+      });
+    } catch {
+      // Proceed with default Tesseract parameters if unsupported
+    }
     const combinedItems: ScannerMedicineRow[] = [];
     const docTypes: ScannerDocumentType[] = [];
 
@@ -263,7 +406,8 @@ function MedicineImportContent() {
 
         let rawText = page.embeddedText?.trim() || "";
         if (rawText.length < 40 && page.previewDataUrl) {
-          const ret = await worker.recognize(page.previewDataUrl);
+          const ocrInput = await preprocessImageForOCR(page.previewDataUrl);
+          const ret = await worker.recognize(ocrInput);
           rawText = [rawText, ret.data.text].filter(Boolean).join("\n");
         }
 
@@ -648,7 +792,7 @@ function MedicineImportContent() {
       {/* Inline Status / Error Banner (no window.alert) */}
       {banner && (
         <div
-          className={`flex items-start justify-between gap-3 rounded-xl border p-3.5 text-sm ${
+          className={`flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between sm:gap-3 rounded-xl border p-3.5 text-sm overflow-hidden ${
             banner.type === "error"
               ? "border-red-500/40 bg-red-500/10 text-red-200"
               : banner.type === "warning"
@@ -658,14 +802,14 @@ function MedicineImportContent() {
               : "border-blue-500/40 bg-blue-500/10 text-blue-200"
           }`}
         >
-          <div className="flex items-start gap-2.5">
+          <div className="flex items-start gap-2.5 min-w-0 flex-1">
             <Info className="h-4 w-4 mt-0.5 shrink-0" />
-            <span>{banner.text}</span>
+            <span className="min-w-0 break-words leading-relaxed">{banner.text}</span>
           </div>
           <button
             type="button"
             onClick={() => setBanner(null)}
-            className="text-xs opacity-75 hover:opacity-100 shrink-0"
+            className="self-end sm:self-start text-xs font-medium opacity-80 hover:opacity-100 shrink-0 whitespace-nowrap"
           >
             Dismiss
           </button>
